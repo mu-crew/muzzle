@@ -192,6 +192,7 @@ from the run log: [recipes/tune.md](recipes/tune.md).
   [recipes/tune.md](recipes/tune.md).
 - Making a trace, replaying it, the interactive probe:
   [recipes/bench.md](recipes/bench.md).
-- Installing or checking pi, Claude Code, Codex, opencode, or hand-wrapping;
+- Installing or checking pi, Claude Code, Codex, Muse Code, cursor-agent,
+  opencode, or hand-wrapping;
   harness timeouts; why a hook's `allow` skips the permission prompt:
   [recipes/harnesses.md](recipes/harnesses.md).

@@ -11,8 +11,13 @@ No daemon. [Why, and what it trades](docs/why.md).
 
 ```sh
 npm i -g @mu-crew/muzzle            # the binary
+muzzle init                         # hook entries for Claude Code, Codex, Muse Code, cursor-agent
 pi install npm:@mu-crew/muzzle      # the pi extension and skill
 ```
+
+`muzzle init` writes only for harnesses set up on this machine and touches
+only its own entries ([docs/harnesses/](docs/harnesses/README.md)); `muzzle
+doctor` checks the result.
 
 Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or `cargo install muzzle-cli`.
 
@@ -101,7 +106,7 @@ in 40% of the time. Jobs wait in the queue instead, and wait plus run comes
 to about 327 s at p90: the same as the run time alone without muzzle, with
 the machine responsive throughout. Packed 24 times as densely, the machine
 without muzzle peaked at a load of 157 and 103 ms for `git status`; muzzle
-held it at 19 and 7 ms.
+at the old 14-slot budget (the only 24× run) held it at 19 and 7 ms.
 
 The default is 1.5 slots per core (`overcommit = 1.5`, 22 slots on this
 machine after the reserve of 2). One slot per core, the 0.2.4 default, kept

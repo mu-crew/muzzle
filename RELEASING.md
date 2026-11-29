@@ -19,7 +19,7 @@ through OIDC (trusted publishing).
    git push origin main v0.1.1
    ```
 
-Before any `npm publish`, by hand or in CI, fill `npm/<platform>/bin/muzzle`
+Before any `npm publish`, by hand or in CI, fill `npm/muzzle-<platform>/bin/muzzle`
 with the built binary (`chmod +x`) and run:
 
 ```sh
@@ -51,11 +51,10 @@ The workflow also creates the GitHub release for the tag, with the matching
 CHANGELOG section as its notes. It fails if that section is missing, so add
 the CHANGELOG entry before tagging.
 
-## Before the first release
+## Before tagging
 
-`@mu-crew/muzzle`, its three platform packages and the `muzzle-cli` crate do
-not exist yet, so trusted publishing cannot be set up for them. Publishing,
-creating the GitHub repo and tagging are human-only (umbrella task notes).
+All four npm packages and the `muzzle-cli` crate exist (0.4.2 is published),
+so CI publishes every release. Tagging is human-only.
 
 Before tagging, re-check the stored Claude Code and Codex hook payloads
 against each harness's current docs (spec §Integrations).
