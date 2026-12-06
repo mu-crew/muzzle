@@ -246,13 +246,17 @@ fn job_started(muzzle: &Child, program: &str) {
 }
 
 fn ps_comm(pid: i32) -> Option<String> {
+    // Use argv[0] from args= rather than comm=: Linux truncates comm to 15
+    // bytes, which clips long paths like /nix/store/.../bin/sleep.
     let out = Command::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .args(["-o", "args=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    // macOS ps prints the full path.
-    Some(comm.rsplit('/').next().unwrap_or("").to_string())
+    let first = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .to_string();
+    Some(first.rsplit('/').next().unwrap_or("").to_string())
 }
 
 fn waiters(env: &Env) -> usize {
