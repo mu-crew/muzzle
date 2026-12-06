@@ -3,3 +3,4 @@ node_modules/
 bench/real.toml
 *.private.jsonl
 __pycache__/
+.direnv/
