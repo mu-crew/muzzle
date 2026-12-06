@@ -98,7 +98,7 @@
               pkgs.git
               pkgs.perl
               pkgs.python3
-              pkgs.nodejs_24
+              pkgs.nodejs_26
             ]
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.procps

@@ -19,7 +19,9 @@ pi install npm:@mu-crew/muzzle      # the pi extension and skill
 only its own entries ([docs/harnesses/](docs/harnesses/README.md)); `muzzle
 doctor` checks the result.
 
-Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or `cargo install muzzle-cli`.
+Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or install via Nix
+(`nix profile add github:mu-crew/muzzle`; the flake also exposes
+`overlays.default`), or `cargo install muzzle-cli`.
 
 ## Use
 
