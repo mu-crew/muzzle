@@ -9,13 +9,7 @@
       muzzle-package =
         {
           lib,
-          stdenv,
           rustPlatform,
-          git,
-          perl,
-          python3,
-          procps,
-          util-linux,
         }:
         rustPlatform.buildRustPackage {
           pname = "muzzle";
@@ -44,25 +38,9 @@
 
           strictDeps = true;
 
-          nativeCheckInputs = [
-            git
-            perl
-            python3
-          ]
-          ++ lib.optionals stdenv.hostPlatform.isLinux [
-            procps
-            util-linux
-          ];
-
-          postPatch = ''
-            patchShebangs bench/
-          '';
-
-          preCheck = ''
-            export HOME="$(mktemp -d)"
-            export XDG_STATE_HOME="$(mktemp -d)"
-            export XDG_CONFIG_HOME="$(mktemp -d)"
-          '';
+          # Integration tests spawn process groups and call ps (blocked in the
+          # macOS Nix sandbox); the full suite runs in CI via nix develop.
+          doCheck = false;
 
           meta = {
             description = "Per-host admission for heavy commands, with a run log that tunes itself";
