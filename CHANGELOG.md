@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.5.0
+
+Changed:
+
+- **Grok Build replaces cursor-agent.** `muzzle hook grok` handles Grok's
+  `PreToolUse` hook (`run_terminal_command` / `Bash` / `Shell`) with
+  `hookSpecificOutput.updatedInput`, and `muzzle init` writes the grouped
+  hook entry into `$GROK_HOME/hooks/hooks.json` (default
+  `~/.grok/hooks/hooks.json`).
+- **Nix flake & CI.** Added `flake.nix` for NixOS / nix-darwin installs and
+  consolidated CI onto Nix.
+
 ## 0.4.2
 
 Changed:
