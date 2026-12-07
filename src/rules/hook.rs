@@ -70,14 +70,15 @@ pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
     };
     // Path rules follow the directory the command runs in: Muse's
     // `workdir` or Grok's `tool_input.cwd` when named, else the payload's `cwd`.
-    let root = dir(payload.get("workspaceRoot"))
-        .or_else(|| dir(payload.get("cwd")));
+    let root = dir(payload.get("workspaceRoot")).or_else(|| dir(payload.get("cwd")));
     let session = dir(payload.get("cwd"))
         .or_else(|| root.clone())
         .unwrap_or_else(current_dir);
     let cwd = match shell {
         Shell::Muse => dir(input.get("workdir")).map(|w| muse_workdir(&w, &session)),
-        Shell::Grok => dir(input.get("cwd")).map(|c| grok_cwd(&c, root.as_deref(), &super::config::home())),
+        Shell::Grok => {
+            dir(input.get("cwd")).map(|c| grok_cwd(&c, root.as_deref(), &super::config::home()))
+        }
         Shell::Claude | Shell::Codex => None,
     }
     .unwrap_or(session);
@@ -963,11 +964,7 @@ mod tests {
 
     #[test]
     fn grok_shell_match_is_rewritten_without_permission_decision() {
-        let r = reply(
-            Harness::Grok,
-            &fixture("grok-shell-match.json"),
-            &config(),
-        );
+        let r = reply(Harness::Grok, &fixture("grok-shell-match.json"), &config());
         assert_eq!(undecided(&r)["command"], GROK_LINE);
         let r = reply(
             Harness::Grok,
@@ -1045,20 +1042,32 @@ mod tests {
         let line = "muzzle run --rule=p --slots 3 -- bash -c 'make -j'";
         payload["tool_input"]["cwd"] = json!("");
         payload["cwd"] = json!(dir.path());
-        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
+        assert_eq!(
+            undecided(&reply(Harness::Grok, &payload, &c))["command"],
+            line
+        );
         payload["cwd"] = json!("/elsewhere");
         assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
         payload["tool_input"]["cwd"] = json!(dir.path());
-        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
+        assert_eq!(
+            undecided(&reply(Harness::Grok, &payload, &c))["command"],
+            line
+        );
         payload["tool_input"]["cwd"] = json!("");
         payload["cwd"] = json!("");
         payload["workspaceRoot"] = json!("");
         assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
         payload["workspaceRoot"] = json!(dir.path());
-        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
+        assert_eq!(
+            undecided(&reply(Harness::Grok, &payload, &c))["command"],
+            line
+        );
         payload["workspaceRoot"] = json!(dir.path().parent().unwrap());
         payload["tool_input"]["cwd"] = json!(dir.path().file_name().unwrap().to_str().unwrap());
-        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
+        assert_eq!(
+            undecided(&reply(Harness::Grok, &payload, &c))["command"],
+            line
+        );
     }
 
     #[test]

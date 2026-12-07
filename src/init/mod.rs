@@ -507,7 +507,11 @@ mod tests {
         let h = home();
         let path = h.path().join(".grok/hooks/hooks.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\"}]}]}}").unwrap();
+        std::fs::write(
+            &path,
+            "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\"}]}]}}",
+        )
+        .unwrap();
         install(&dirs(&h), Some(&["grok"]));
         let first = std::fs::read(&path).unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();

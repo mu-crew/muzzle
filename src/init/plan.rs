@@ -449,7 +449,8 @@ mod tests {
 
     #[test]
     fn grok_keeps_other_events_and_replaces_stray_muzzle() {
-        let before = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mu hook stop grok"}]}]}}"#;
+        let before =
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mu hook stop grok"}]}]}}"#;
         let (p, out) = settle("grok", before);
         assert_eq!(p.added, ["PreToolUse"]);
         assert!(out.contains(r#""command":"muzzle hook grok""#), "{out}");
