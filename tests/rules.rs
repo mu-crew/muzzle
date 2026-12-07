@@ -407,9 +407,9 @@ fn hook_replies_to_stored_payloads() {
 }
 
 /// every-harness D14 through the binary: Muse Code's `bash` under
-/// `hook claude`, and cursor-agent's `preToolUse` `updated_input` rewrite.
+/// `hook claude`, and Grok's `PreToolUse` `updatedInput` rewrite.
 #[test]
-fn hook_serves_muse_and_cursor() {
+fn hook_serves_muse_and_grok() {
     let home = tempfile::tempdir().unwrap();
     let line = "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo test --workspace'";
     let v = json_out(&muzzle(
@@ -421,27 +421,26 @@ fn hook_serves_muse_and_cursor() {
     assert_eq!(v["hookSpecificOutput"]["updatedInput"]["command"], line);
     let v = json_out(&muzzle(
         home.path(),
-        &["hook", "cursor"],
-        Some(&fixture("cursor-shell-match.json")),
+        &["hook", "grok"],
+        Some(&fixture("grok-shell-match.json")),
     ));
-    // In-place rewrite, no permission decision (every-harness D14,
-    // amended 2026-11-28).
-    assert_eq!(v, json!({"updated_input": {"command": line}}));
-    let mut rerun: Value = serde_json::from_str(&fixture("cursor-shell-match.json")).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["updatedInput"]["command"], line);
+    assert!(v["hookSpecificOutput"].get("permissionDecision").is_none());
+    let mut rerun: Value = serde_json::from_str(&fixture("grok-shell-match.json")).unwrap();
     rerun["tool_input"]["command"] = json!(line);
     let v = json_out(&muzzle(
         home.path(),
-        &["hook", "cursor"],
+        &["hook", "grok"],
         Some(&rerun.to_string()),
     ));
     assert_eq!(v, json!({}));
     let v = json_out(&muzzle(
         home.path(),
-        &["hook", "cursor"],
-        Some(&fixture("cursor-shell-nomatch.json")),
+        &["hook", "grok"],
+        Some(&fixture("grok-shell-nomatch.json")),
     ));
     assert_eq!(v, json!({}));
-    let out = muzzle(home.path(), &["hook", "cursor"], Some("not json"));
+    let out = muzzle(home.path(), &["hook", "grok"], Some("not json"));
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
 }

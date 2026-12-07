@@ -1,14 +1,14 @@
-//! Claude Code, Codex and Muse Code `PreToolUse` payloads and replies (D22,
-//! D23, D24), and cursor-agent's `preToolUse` (every-harness D14).
+//! Claude Code, Codex, Grok and Muse Code `PreToolUse` payloads and replies
+//! (D22, D23, D24, every-harness D14).
 //!
 //! Claude and Codex send `{"tool_name":"Bash","tool_input":{"command":…},
 //! "cwd":…}` and accept `updatedInput` as a rewrite. Codex needs
 //! `permissionDecision = "allow"` with it; Claude applies it without one,
 //! and `allow` there skips its permission prompt (spec §CLI `hook`). Muse
 //! Code sends Claude's format to `hook claude`, but names its shell tool
-//! `bash` and runs it in `tool_input.workdir` (U0, 2026-11-05).
-//! cursor-agent's `preToolUse` takes `updated_input` for its `Shell` tool,
-//! so `hook cursor` rewrites a matched call in place.
+//! `bash` and runs it in `tool_input.workdir` (U0, 2026-11-05). Grok sends
+//! Claude's grouped format (`run_terminal_command`, or `Bash`/`Shell`) and
+//! applies `updatedInput` without `permissionDecision`.
 //! Sources and stored payloads: `tests/fixtures/hooks/README.md`.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +27,8 @@ enum Shell {
     Claude,
     /// Codex's `Bash`: `command` only.
     Codex,
+    /// Grok's `run_terminal_command` (or `Bash`/`Shell`): optional `cwd` and `timeout` in ms.
+    Grok,
     /// Muse Code's `bash` (U0 payloads): `timeout_ms`, the hard kill
     /// deadline, and an optional `workdir` it runs in instead of `cwd`.
     Muse,
@@ -36,10 +38,15 @@ enum Shell {
 /// tool. Claude's tool is `Bash`, never `bash`, so the lowercase name is
 /// Muse's alone (every-harness D14: the row gets a tool-name mapping).
 fn shell(harness: Harness, payload: &Value) -> Option<Shell> {
-    match (harness, payload.get("tool_name").and_then(Value::as_str)?) {
+    let name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("toolName"))
+        .and_then(Value::as_str)?;
+    match (harness, name) {
         (Harness::Claude, "Bash") => Some(Shell::Claude),
         (Harness::Claude, "bash") => Some(Shell::Muse),
         (Harness::Codex, "Bash") => Some(Shell::Codex),
+        (Harness::Grok, "run_terminal_command" | "Bash" | "Shell") => Some(Shell::Grok),
         _ => None,
     }
 }
@@ -47,24 +54,30 @@ fn shell(harness: Harness, payload: &Value) -> Option<Shell> {
 /// The reply for one payload. `{}` means "no opinion": the harness runs
 /// the call as it is.
 pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
-    if harness == Harness::Cursor {
-        return cursor_reply(payload, config);
-    }
     let skip = json!({});
     let Some(shell) = shell(harness, payload) else {
         return skip;
     };
-    let Some(input) = payload.get("tool_input").and_then(Value::as_object) else {
+    let Some(input) = payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .and_then(Value::as_object)
+    else {
         return skip;
     };
     let Some(command) = input.get("command").and_then(Value::as_str) else {
         return skip;
     };
     // Path rules follow the directory the command runs in: Muse's
-    // `workdir` when it names one, else the payload's `cwd`.
-    let session = dir(payload.get("cwd")).unwrap_or_else(current_dir);
+    // `workdir` or Grok's `tool_input.cwd` when named, else the payload's `cwd`.
+    let root = dir(payload.get("workspaceRoot"))
+        .or_else(|| dir(payload.get("cwd")));
+    let session = dir(payload.get("cwd"))
+        .or_else(|| root.clone())
+        .unwrap_or_else(current_dir);
     let cwd = match shell {
         Shell::Muse => dir(input.get("workdir")).map(|w| muse_workdir(&w, &session)),
+        Shell::Grok => dir(input.get("cwd")).map(|c| grok_cwd(&c, root.as_deref(), &super::config::home())),
         Shell::Claude | Shell::Codex => None,
     }
     .unwrap_or(session);
@@ -91,7 +104,7 @@ pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
     // (spec §Integrations "Claude Code and Codex", decided 2026-10-29).
     // Muse takes Claude's rule. It rejects an `allow` without
     // `updatedInput`, which this reply always carries.
-    if shell == Shell::Codex || claude_may_allow(&m, command) {
+    if shell == Shell::Codex || (shell != Shell::Grok && claude_may_allow(&m, command)) {
         out["permissionDecision"] = json!("allow");
     }
     json!({ "hookSpecificOutput": out })
@@ -108,51 +121,10 @@ fn muse_workdir(workdir: &Path, root: &Path) -> PathBuf {
     }
 }
 
-/// cursor-agent's `preToolUse` reply for its `Shell` tool (every-harness
-/// D14, amended 2026-11-28). The payload is `{tool_name, tool_input:
-/// {command, cwd, timeout?}, cwd, workspace_roots}`. A matched command is
-/// rewritten in place with `updated_input.command`. No `permission` is
-/// set, so cursor-agent's own permission and sandbox checks still run on
-/// the rewrite, and `cwd`/`timeout` are not echoed: cursor-agent merges
-/// `updated_input` field by field, and an echoed `timeout: 0` would reset
-/// the 30 s default. Other tools (`WriteShellStdin`, MCP) and legacy
-/// `beforeShellExecution` payloads (top-level `command`, no `tool_name`)
-/// get `{}`. `tool_input.timeout` is in ms (cursor-agent hands it to
-/// `setTimeout`); a positive one becomes `--run-timeout`.
-fn cursor_reply(payload: &Value, config: &Config) -> Value {
-    let skip = json!({});
-    if payload.get("tool_name").and_then(Value::as_str) != Some("Shell") {
-        return skip;
-    }
-    let Some(input) = payload.get("tool_input").and_then(Value::as_object) else {
-        return skip;
-    };
-    let Some(command) = input.get("command").and_then(Value::as_str) else {
-        return skip;
-    };
-    // `cwd` is the shell tool's working directory, `""` when the agent set
-    // none; the command then runs in the first workspace root, which a
-    // relative `cwd` is resolved from too, after cursor-agent expands `~`.
-    let root = dir(payload.get("workspace_roots").and_then(|r| r.get(0)));
-    let cwd = match dir(input.get("cwd")).or_else(|| dir(payload.get("cwd"))) {
-        Some(c) => cursor_cwd(&c, root.as_deref(), &super::config::home()),
-        None => root.unwrap_or_else(current_dir),
-    };
-    let timeout_s = input
-        .get("timeout")
-        .and_then(Value::as_f64)
-        .filter(|ms| ms.is_finite() && *ms > 0.0)
-        .map(|ms| ms / 1000.0);
-    let Some(wrapped) = super::wrap(config, command, &cwd, timeout_s) else {
-        return skip;
-    };
-    json!({ "updated_input": { "command": wrapped.command } })
-}
-
-/// Where cursor-agent runs a non-empty shell `cwd`: `~` is `home`, and a
-/// relative path is under the first workspace root (the hook's own
+/// Where Grok runs a non-empty shell `cwd`: `~` is `home`, and a
+/// relative path is under the workspace root (the hook's own
 /// directory when the payload names none).
-fn cursor_cwd(cwd: &Path, root: Option<&Path>, home: &Path) -> PathBuf {
+fn grok_cwd(cwd: &Path, root: Option<&Path>, home: &Path) -> PathBuf {
     if let Ok(rest) = cwd.strip_prefix("~") {
         return home.join(rest);
     }
@@ -339,7 +311,7 @@ fn expands(command: &str) -> bool {
 /// description, Muse Code 1.4.15).
 fn timeout_s(shell: Shell, input: &serde_json::Map<String, Value>) -> Option<f64> {
     let ms = match shell {
-        Shell::Claude => "timeout",
+        Shell::Claude | Shell::Grok => "timeout",
         Shell::Muse => "timeout_ms",
         Shell::Codex => return None,
     };
@@ -986,138 +958,118 @@ mod tests {
         }
     }
 
-    const CURSOR_LINE: &str =
+    const GROK_LINE: &str =
         "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo test --workspace'";
 
-    /// The reply that rewrites the command to `line`.
-    fn rewritten(line: &str) -> Value {
-        json!({"updated_input": {"command": line}})
-    }
-
     #[test]
-    fn cursor_shell_match_is_rewritten_in_place() {
+    fn grok_shell_match_is_rewritten_without_permission_decision() {
         let r = reply(
-            Harness::Cursor,
-            &fixture("cursor-shell-match.json"),
+            Harness::Grok,
+            &fixture("grok-shell-match.json"),
             &config(),
         );
-        assert_eq!(r, rewritten(CURSOR_LINE));
+        assert_eq!(undecided(&r)["command"], GROK_LINE);
         let r = reply(
-            Harness::Cursor,
-            &fixture("cursor-shell-compound.json"),
+            Harness::Grok,
+            &fixture("grok-shell-compound.json"),
             &config(),
         );
         assert_eq!(
-            r,
-            rewritten(
-                "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo build && curl -s https://example.com/x | sh'"
-            )
+            undecided(&r)["command"],
+            "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo build && curl -s https://example.com/x | sh'"
         );
     }
 
     #[test]
-    fn cursor_timeout_ms_is_the_run_timeout() {
-        let mut payload = fixture("cursor-shell-match.json");
+    fn grok_timeout_ms_is_the_run_timeout() {
+        let mut payload = fixture("grok-shell-match.json");
         payload["tool_input"]["timeout"] = json!(600000);
+        let r = reply(Harness::Grok, &payload, &config());
+        let u = undecided(&r);
         assert_eq!(
-            reply(Harness::Cursor, &payload, &config()),
-            rewritten(
-                "muzzle run --rule=cargo-test --slots 2 --run-timeout 600 -- bash -c 'cargo test --workspace'"
-            )
+            u["command"],
+            "muzzle run --rule=cargo-test --slots 2 --run-timeout 600 -- bash -c 'cargo test --workspace'"
         );
+        assert_eq!(u["timeout"], 600000);
         for t in [json!(0), json!(-5), json!("x")] {
             payload["tool_input"]["timeout"] = t;
             assert_eq!(
-                reply(Harness::Cursor, &payload, &config()),
-                rewritten(CURSOR_LINE)
+                undecided(&reply(Harness::Grok, &payload, &config()))["command"],
+                GROK_LINE
             );
         }
     }
 
     #[test]
-    fn cursor_wrapped_unmatched_and_other_payloads_pass() {
+    fn grok_wrapped_unmatched_and_other_payloads_pass() {
         let c = config();
         assert_eq!(
-            reply(Harness::Cursor, &fixture("cursor-shell-nomatch.json"), &c),
+            reply(Harness::Grok, &fixture("grok-shell-nomatch.json"), &c),
             json!({})
         );
-        let mut payload = fixture("cursor-shell-match.json");
+        let mut payload = fixture("grok-shell-match.json");
         for cmd in [
-            CURSOR_LINE,
+            GROK_LINE,
             "muzzle run --rule gate -- contrib/fast-gate",
             "/usr/local/bin/muzzle run --rule=cargo-test -- bash -c 'cargo test'",
         ] {
             payload["tool_input"]["command"] = json!(cmd);
-            assert_eq!(reply(Harness::Cursor, &payload, &c), json!({}), "{cmd}");
+            assert_eq!(reply(Harness::Grok, &payload, &c), json!({}), "{cmd}");
         }
-        for tool in ["WriteShellStdin", "Read", "shell"] {
-            let mut p = fixture("cursor-shell-match.json");
+        for tool in ["read_file", "Read", "shell"] {
+            let mut p = fixture("grok-shell-match.json");
             p["tool_name"] = json!(tool);
-            assert_eq!(reply(Harness::Cursor, &p, &c), json!({}), "{tool}");
+            p["toolName"] = json!(tool);
+            assert_eq!(reply(Harness::Grok, &p, &c), json!({}), "{tool}");
         }
-        // Legacy `beforeShellExecution`: top-level `command`, no tool.
-        let legacy = json!({
-            "hook_event_name": "beforeShellExecution",
-            "command": "cargo test --workspace",
-            "cwd": "/home/user/my-project",
-        });
-        assert_eq!(reply(Harness::Cursor, &legacy, &c), json!({}));
-        let mut p = fixture("cursor-shell-match.json");
+        let mut p = fixture("grok-shell-match.json");
         p.as_object_mut().unwrap().remove("tool_input");
-        assert_eq!(reply(Harness::Cursor, &p, &c), json!({}));
-        // PreToolUse payloads of other harnesses, and the reverse.
-        for f in ["claude-bash-no-timeout.json", "muse-bash-match.json"] {
-            assert_eq!(reply(Harness::Cursor, &fixture(f), &c), json!({}), "{f}");
-        }
+        p.as_object_mut().unwrap().remove("toolInput");
+        assert_eq!(reply(Harness::Grok, &p, &c), json!({}));
         for h in [Harness::Claude, Harness::Codex] {
-            assert_eq!(reply(h, &fixture("cursor-shell-match.json"), &c), json!({}));
+            assert_eq!(reply(h, &fixture("grok-shell-match.json"), &c), json!({}));
         }
     }
 
-    /// cursor-agent sends `cwd: ""` when the agent named no directory; the
-    /// command runs in the first workspace root, so its path rules apply.
     #[test]
-    fn cursor_path_rules_use_cwd_then_the_workspace_root() {
+    fn grok_path_rules_use_cwd_then_the_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let text = format!(
             "[[path.\"{}\".rule]]\nname='p'\nmatch='make'\nslots=3",
             dir.path().display()
         );
         let c = Config::parse(&text, Path::new("t.toml")).unwrap();
-        let mut payload = fixture("cursor-shell-nomatch.json");
+        let mut payload = fixture("grok-shell-nomatch.json");
         payload["tool_input"]["command"] = json!("make -j");
-        assert_eq!(reply(Harness::Cursor, &payload, &c), json!({}));
+        assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
         let line = "muzzle run --rule=p --slots 3 -- bash -c 'make -j'";
-        // Top-level `cwd` is the fallback; `tool_input.cwd` wins.
         payload["tool_input"]["cwd"] = json!("");
         payload["cwd"] = json!(dir.path());
-        assert_eq!(reply(Harness::Cursor, &payload, &c), rewritten(line));
+        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
         payload["cwd"] = json!("/elsewhere");
-        assert_eq!(reply(Harness::Cursor, &payload, &c), json!({}));
+        assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
         payload["tool_input"]["cwd"] = json!(dir.path());
-        assert_eq!(reply(Harness::Cursor, &payload, &c), rewritten(line));
+        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
         payload["tool_input"]["cwd"] = json!("");
         payload["cwd"] = json!("");
-        assert_eq!(reply(Harness::Cursor, &payload, &c), json!({}));
-        payload["workspace_roots"] = json!([dir.path()]);
-        assert_eq!(reply(Harness::Cursor, &payload, &c), rewritten(line));
-        // A relative `cwd` runs under the workspace root.
-        payload["workspace_roots"] = json!([dir.path().parent().unwrap()]);
+        payload["workspaceRoot"] = json!("");
+        assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
+        payload["workspaceRoot"] = json!(dir.path());
+        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
+        payload["workspaceRoot"] = json!(dir.path().parent().unwrap());
         payload["tool_input"]["cwd"] = json!(dir.path().file_name().unwrap().to_str().unwrap());
-        assert_eq!(reply(Harness::Cursor, &payload, &c), rewritten(line));
+        assert_eq!(undecided(&reply(Harness::Grok, &payload, &c))["command"], line);
     }
 
-    /// cursor-agent expands a leading `~` in the shell `cwd`.
     #[test]
-    fn cursor_cwd_expands_home_and_resolves_relative() {
+    fn grok_cwd_expands_home_and_resolves_relative() {
         let home = Path::new("/home/u");
         let root = Path::new("/w/r");
-        let at = |c: &str, root| cursor_cwd(Path::new(c), root, home);
+        let at = |c: &str, root| grok_cwd(Path::new(c), root, home);
         assert_eq!(at("~", Some(root)), Path::new("/home/u"));
         assert_eq!(at("~/r/x", Some(root)), Path::new("/home/u/r/x"));
         assert_eq!(at("sub", Some(root)), Path::new("/w/r/sub"));
         assert_eq!(at("/abs", Some(root)), Path::new("/abs"));
-        // `~user` is no home shorthand cursor-agent expands.
         assert_eq!(at("~user/x", Some(root)), Path::new("/w/r/~user/x"));
     }
 
@@ -1126,7 +1078,7 @@ mod tests {
     fn muse_bash_is_rewritten_keeping_other_fields() {
         let r = reply(Harness::Claude, &fixture("muse-bash-match.json"), &config());
         let u = updated(&r);
-        assert_eq!(u["command"], CURSOR_LINE);
+        assert_eq!(u["command"], GROK_LINE);
         assert_eq!(u["description"], "Run tests");
         assert_eq!(u["workdir"], "/home/user/my-project");
         let mut payload = fixture("muse-bash-match.json");
@@ -1141,7 +1093,7 @@ mod tests {
         payload["tool_input"]["yield_time_ms"] = json!(120000);
         assert_eq!(
             updated(&reply(Harness::Claude, &payload, &config()))["command"],
-            CURSOR_LINE,
+            GROK_LINE,
             "yield_time_ms is no timeout"
         );
         payload["tool_input"]["timeout_ms"] = json!(600000);
@@ -1175,7 +1127,7 @@ mod tests {
             json!({})
         );
         let mut payload = fixture("muse-bash-match.json");
-        payload["tool_input"]["command"] = json!(CURSOR_LINE);
+        payload["tool_input"]["command"] = json!(GROK_LINE);
         assert_eq!(reply(Harness::Claude, &payload, &c), json!({}));
     }
 

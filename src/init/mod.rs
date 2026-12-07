@@ -31,6 +31,7 @@ pub struct Dirs {
     pub home: PathBuf,
     pub claude: PathBuf,
     pub codex: PathBuf,
+    pub grok: PathBuf,
 }
 
 impl Dirs {
@@ -40,11 +41,12 @@ impl Dirs {
             home: home.to_path_buf(),
             claude: home.join(".claude"),
             codex: home.join(".codex"),
+            grok: home.join(".grok"),
         }
     }
 
-    /// `CLAUDE_CONFIG_DIR` and `CODEX_HOME` move theirs, as they do for the
-    /// harness and for doctor. Muse Code runs hooks with a cleared
+    /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GROK_HOME` move theirs, as they
+    /// do for the harness and for doctor. Muse Code runs hooks with a cleared
     /// environment, so its path stays fixed under the home directory.
     pub fn from_env(home: &Path) -> Dirs {
         let env = |var: &str| {
@@ -56,6 +58,7 @@ impl Dirs {
         Dirs {
             claude: env("CLAUDE_CONFIG_DIR").unwrap_or(d.claude),
             codex: env("CODEX_HOME").unwrap_or(d.codex),
+            grok: env("GROK_HOME").unwrap_or(d.grok),
             home: d.home,
         }
     }
@@ -63,15 +66,17 @@ impl Dirs {
     /// One harness's settings file, and the directory whose presence says
     /// the harness is set up here. Without `--hooks`, `init` writes only
     /// where that directory (or the file) exists, so a machine with no
-    /// cursor-agent grows no `~/.cursor`.
+    /// Grok grows no `~/.grok`.
     pub fn location(&self, t: &Target) -> (PathBuf, PathBuf) {
-        let (dir, file) = match t.harness {
-            "claude" => (self.claude.clone(), "settings.json"),
-            "codex" => (self.codex.clone(), "hooks.json"),
-            "cursor-agent" => (self.home.join(".cursor"), "hooks.json"),
-            _ => (self.home.join(".config/muse"), "settings.json"),
-        };
-        (dir.join(file), dir)
+        match t.harness {
+            "claude" => (self.claude.join("settings.json"), self.claude.clone()),
+            "codex" => (self.codex.join("hooks.json"), self.codex.clone()),
+            "grok" => (self.grok.join("hooks/hooks.json"), self.grok.clone()),
+            _ => {
+                let dir = self.home.join(".config/muse");
+                (dir.join("settings.json"), dir)
+            }
+        }
     }
 }
 
@@ -421,7 +426,7 @@ fn harness_name(h: HookTarget) -> &'static str {
     match h {
         HookTarget::Claude => "claude",
         HookTarget::Codex => "codex",
-        HookTarget::CursorAgent => "cursor-agent",
+        HookTarget::Grok => "grok",
         HookTarget::Muse => "muse",
         HookTarget::All => "all",
     }
@@ -480,11 +485,11 @@ mod tests {
     #[test]
     fn only_harnesses_set_up_here_are_written() {
         let h = home();
-        std::fs::create_dir_all(h.path().join(".cursor")).unwrap();
+        std::fs::create_dir_all(h.path().join(".grok")).unwrap();
         let r = install(&dirs(&h), None);
         let states: Vec<_> = r.iter().map(|r| (r.harness, r.state)).collect();
         assert!(
-            states.contains(&("cursor-agent", InstallState::Written)),
+            states.contains(&("grok", InstallState::Written)),
             "{states:?}"
         );
         assert!(
@@ -500,13 +505,13 @@ mod tests {
     #[test]
     fn a_second_install_rewrites_nothing() {
         let h = home();
-        let path = h.path().join(".cursor/hooks.json");
+        let path = h.path().join(".grok/hooks/hooks.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "{\"hooks\": {\"stop\": [{\"command\": \"x\"}]}}").unwrap();
-        install(&dirs(&h), Some(&["cursor-agent"]));
+        std::fs::write(&path, "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"x\"}]}]}}").unwrap();
+        install(&dirs(&h), Some(&["grok"]));
         let first = std::fs::read(&path).unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let r = install(&dirs(&h), Some(&["cursor-agent"]));
+        let r = install(&dirs(&h), Some(&["grok"]));
         assert_eq!(r[2].state, InstallState::Unchanged);
         assert_eq!(std::fs::read(&path).unwrap(), first);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
@@ -517,11 +522,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let h = home();
         let dots = h.path().join("dots/hooks.json");
-        let link = h.path().join(".cursor/hooks.json");
+        let link = h.path().join(".grok/hooks/hooks.json");
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         // Dangling: the target is created where the link points.
         std::os::unix::fs::symlink(&dots, &link).unwrap();
-        install(&dirs(&h), Some(&["cursor-agent"]));
+        install(&dirs(&h), Some(&["grok"]));
         assert!(
             std::fs::symlink_metadata(&link)
                 .unwrap()
@@ -531,7 +536,7 @@ mod tests {
         assert!(
             std::fs::read_to_string(&dots)
                 .unwrap()
-                .contains("muzzle hook cursor")
+                .contains("muzzle hook grok")
         );
         assert_eq!(
             std::fs::metadata(&dots).unwrap().permissions().mode() & 0o777,
@@ -539,7 +544,7 @@ mod tests {
         );
 
         std::fs::write(&dots, "{not json").unwrap();
-        let r = install(&dirs(&h), Some(&["cursor-agent"]));
+        let r = install(&dirs(&h), Some(&["grok"]));
         assert_eq!(r[2].state, InstallState::Refused, "{r:?}");
         assert!(r[2].error.as_deref().unwrap().contains("not valid JSON"));
         assert_eq!(std::fs::read_to_string(&dots).unwrap(), "{not json");
@@ -550,28 +555,28 @@ mod tests {
     #[test]
     fn check_reports_unhooked_ok_and_drift() {
         let h = home();
-        let path = h.path().join(".cursor/hooks.json");
+        let path = h.path().join(".grok/hooks/hooks.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert_eq!(check(&dirs(&h))[0].state, CheckState::Unhooked);
         install(&dirs(&h), None);
         assert_eq!(check(&dirs(&h))[0].state, CheckState::Ok);
         std::fs::write(
             &path,
-            r#"{"version":1,"hooks":{"stop":[{"command":"muzzle hook cursor"}]}}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"muzzle hook grok"}]}]}}"#,
         )
         .unwrap();
         let c = &check(&dirs(&h))[0];
         assert_eq!(c.state, CheckState::Drift);
         assert_eq!(
             c.drift(),
-            "missing preToolUse; stray stop: muzzle hook cursor"
+            "missing PreToolUse; stray Stop: muzzle hook grok"
         );
     }
 
     #[test]
     fn a_file_changed_since_its_read_is_not_written() {
         let h = home();
-        let path = h.path().join(".cursor/hooks.json");
+        let path = h.path().join(".grok/hooks/hooks.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{}").unwrap();
         let root = Object::from_pairs(vec![("version", Json::Number(1.into()))]);

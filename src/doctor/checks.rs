@@ -658,7 +658,7 @@ mod tests {
                 None,
             ),
             entry(
-                "cursor-agent",
+                "grok",
                 CheckState::Unreadable,
                 Plan::default(),
                 Some("it is not a JSON object"),
@@ -682,7 +682,7 @@ mod tests {
         assert!(
             t.contains(
                 "hook entries   claude ok, codex none (`muzzle init` adds it), muse drift, \
-                 cursor-agent unreadable"
+                 grok unreadable"
             ),
             "{t}"
         );

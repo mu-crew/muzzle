@@ -28,13 +28,9 @@ below are what `init` writes, for merging by hand or into a project file.
 | Claude Code | `PreToolUse` hook, `muzzle hook claude` | passed on as `--run-timeout`, but Claude's own Bash timeout still counts the wait | only for one simple command whose rule matches at the command word | yes, stored payloads |
 | Codex | `PreToolUse` hook, `muzzle hook codex` | the payload has none; Codex's shell timeout counts the wait | always, compound commands too | yes, stored payloads |
 | Muse Code | `PreToolUse` hook on `bash`, `muzzle hook claude` | `timeout_ms` passed on as `--run-timeout`, still counts the wait | as Claude Code | yes, derived payloads |
-| cursor-agent | `preToolUse` hook (`matcher: "^Shell$"`), `muzzle hook cursor`: rewrites the call in place with `updated_input` | `tool_input.timeout` (ms) passed on as `--run-timeout`; Cursor's 30 s default foreground timeout still counts the wait | n/a: no `permission` field, so the prompt is unchanged | yes, derived payloads |
+| Grok | `PreToolUse` hook (`matcher: "Bash"`), `muzzle hook grok`: rewrites the call in place with `updatedInput` | `tool_input.timeout` (ms) passed on as `--run-timeout` | n/a: no `permissionDecision`, so the prompt is unchanged | yes |
 | opencode | example plugin calling `muzzle wrap` | passed on, still counts the wait | n/a | **no** |
 | aider, cron, humans | wrap by hand | use `--run-timeout` | n/a | n/a |
-
-cursor-agent's `preToolUse` hook can rewrite a call: muzzle replies
-`{"updated_input": {"command": …}}` with the `muzzle run …` line and no
-`permission`, so Cursor's own approval flow still applies.
 
 ## pi
 
@@ -115,37 +111,32 @@ relative paths are the workspace root). Muse hooks run with a cleared
 environment, so the hook reads `~/.config/muzzle/config.toml` even when
 `XDG_CONFIG_HOME` is set; keep the config there too.
 
-## cursor-agent
+## Grok
 
-Merge into `~/.cursor/hooks.json` (or a repo's `.cursor/hooks.json`):
+Merge into `~/.grok/hooks/hooks.json` (or `$GROK_HOME/hooks/hooks.json`):
 
 ```json
 {
-  "version": 1,
   "hooks": {
-    "preToolUse": [
+    "PreToolUse": [
       {
-        "matcher": "^Shell$",
-        "command": "muzzle hook cursor"
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "muzzle hook grok"
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-The matcher is an unanchored regex on the tool name, so a bare `Shell`
-would also match `WriteShellStdin` (stdin typed into a running shell);
-`^Shell$` hooks only real commands.
-
-A matched command is rewritten in place to the `muzzle run --rule=… --
-bash -c '…'` line; nothing is denied or retried. The call's
-`tool_input.timeout` (ms) becomes `--run-timeout`. With no timeout set,
-Cursor's 30 s default foreground shell timeout still counts the queue
-wait, so a long queue can trip it: set a longer timeout on the call.
-
-The legacy `beforeShellExecution` hook is not used. If one is still
-configured to run `muzzle hook cursor`, muzzle answers `{}` (fail open:
-the call runs unwrapped). Re-run `muzzle init` to migrate.
+Grok aliases `Bash` to `run_terminal_command` (and `Shell` under the
+Cursor preset). A matched command is rewritten in place via
+`hookSpecificOutput.updatedInput` without setting `permissionDecision`, so
+Grok's own approval and sandbox checks still apply.
 
 ## Warning: `allow` skips the harness's permission prompt
 

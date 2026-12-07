@@ -92,8 +92,8 @@ const FOREIGN: [(&str, &str); 4] = [
         r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"murmur hook codex"}]}]}}"#,
     ),
     (
-        "home/.cursor/hooks.json",
-        r#"{"version":1,"hooks":{"preToolUse":[{"command":"./guard.sh"}],"stop":[{"command":"murmur hook cursor-agent"}]}}"#,
+        "home/.grok/hooks/hooks.json",
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mu hook stop grok"}]}]}}"#,
     ),
     (
         "home/.config/muse/settings.json",
@@ -141,7 +141,7 @@ fn init_twice_leaves_foreign_entries_intact() {
         home.write(p, text);
     }
     let out = home.ok(&["init"]);
-    for h in ["claude", "codex", "cursor-agent", "muse"] {
+    for h in ["claude", "codex", "grok", "muse"] {
         assert!(out.contains(&format!("hooks {h}: added ")), "{h}: {out}");
     }
     let first: Vec<String> = FOREIGN.iter().map(|(p, _)| home.read(p)).collect();
@@ -160,10 +160,10 @@ fn init_twice_leaves_foreign_entries_intact() {
     );
     assert!(first[0].find("\"Stop\"") < first[0].find("\"PreToolUse\""));
     assert!(first[0].find("./audit.sh") < first[0].find("muzzle hook claude"));
-    assert!(first[2].find("\"version\"") < first[2].find("\"hooks\""));
+    assert!(first[2].find("\"Stop\"") < first[2].find("\"PreToolUse\""));
 
     let out = home.ok(&["init"]);
-    for h in ["claude", "codex", "cursor-agent", "muse"] {
+    for h in ["claude", "codex", "grok", "muse"] {
         assert!(
             out.contains(&format!("hooks {h}: up to date")),
             "{h}: {out}"
@@ -184,7 +184,7 @@ fn init_twice_leaves_foreign_entries_intact() {
         [
             ("claude", "ok"),
             ("codex", "ok"),
-            ("cursor-agent", "ok"),
+            ("grok", "ok"),
             ("muse", "ok")
         ]
     );
@@ -199,7 +199,7 @@ fn a_fresh_init_writes_the_documented_snippets() {
     for (file, snippet) in [
         ("home/.claude/settings.json", "claude-code.hooks.json"),
         ("home/.codex/hooks.json", "codex.hooks.json"),
-        ("home/.cursor/hooks.json", "cursor.hooks.json"),
+        ("home/.grok/hooks/hooks.json", "grok.hooks.json"),
         ("home/.config/muse/settings.json", "muse.hooks.json"),
     ] {
         let want = std::fs::read_to_string(root.join(snippet)).unwrap();
@@ -240,12 +240,12 @@ fn doctor_reports_drift_and_init_refuses_what_it_cannot_read() {
         "home/.claude/settings.json",
         r#"{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"muzzle hook claude"}]}]}}"#,
     );
-    home.write("home/.cursor/hooks.json", "[1, 2]");
+    home.write("home/.grok/hooks/hooks.json", "[1, 2]");
     let out = home.muzzle(&["doctor"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
-        text.contains("hook entries   claude drift, cursor-agent unreadable"),
+        text.contains("hook entries   claude drift, grok unreadable"),
         "{text}"
     );
     assert!(
@@ -258,9 +258,9 @@ fn doctor_reports_drift_and_init_refuses_what_it_cannot_read() {
     let out = home.muzzle(&["init"]);
     assert_eq!(out.status.code(), Some(125), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
-    assert!(err.contains("hooks cursor-agent: left"), "{err}");
+    assert!(err.contains("hooks grok: left"), "{err}");
     assert!(err.contains("not a JSON object"), "{err}");
-    assert_eq!(home.read("home/.cursor/hooks.json"), "[1, 2]");
+    assert_eq!(home.read("home/.grok/hooks/hooks.json"), "[1, 2]");
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         stdout.contains("added PreToolUse; removed PostToolUse: muzzle hook claude"),
@@ -388,15 +388,11 @@ fn doctor_warns_when_muse_hooks_read_another_config() {
 }
 
 #[test]
-fn init_migrates_cursor_before_shell_execution_to_pre_tool_use() {
+fn init_writes_grok_hook_under_grok_home() {
     let home = Home::new();
-    home.write(
-        "home/.cursor/hooks.json",
-        r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"muzzle hook cursor"}],"preToolUse":[{"matcher":"Shell","command":"muzzle hook cursor"}]}}"#,
-    );
-    home.ok(&["init", "--hooks", "cursor-agent"]);
+    home.ok(&["init", "--hooks", "grok"]);
     assert_eq!(
-        json(&home.read("home/.cursor/hooks.json")),
-        json(&std::fs::read_to_string("docs/harnesses/cursor.hooks.json").unwrap())
+        json(&home.read("home/.grok/hooks/hooks.json")),
+        json(&std::fs::read_to_string("docs/harnesses/grok.hooks.json").unwrap())
     );
 }

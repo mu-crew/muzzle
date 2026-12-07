@@ -33,17 +33,9 @@ fn snippet(file: &str) -> (String, String) {
     )
 }
 
-/// The one `preToolUse` hook in cursor-agent's snippet: its `command`,
-/// after checking its anchored `Shell` matcher.
-fn cursor_snippet() -> String {
-    let v: Value = serde_json::from_str(&read("docs/harnesses/cursor.hooks.json")).unwrap();
-    assert_eq!(v["version"], 1);
-    let hooks = v["hooks"].as_object().unwrap();
-    assert_eq!(hooks.len(), 1, "only preToolUse");
-    let entries = hooks["preToolUse"].as_array().unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["matcher"], "^Shell$");
-    entries[0]["command"].as_str().unwrap().to_string()
+/// The one `PreToolUse` hook in Grok's snippet.
+fn grok_snippet() -> (String, String) {
+    snippet("grok.hooks.json")
 }
 
 /// A `PATH` with only the built muzzle's directory before the system dirs,
@@ -220,19 +212,18 @@ fn muse_snippet_replies_to_stored_payloads() {
     }
 }
 
-/// every-harness D14 (amended 2026-11-28): a matched Shell call is
-/// rewritten in place, the rewrite passes, and an unmatched one passes.
 #[test]
-fn cursor_snippet_rewrites_in_place_and_passes_the_rewrite() {
-    let cmd = cursor_snippet();
-    assert_eq!(cmd, "muzzle hook cursor");
+fn grok_snippet_rewrites_in_place_and_passes_the_rewrite() {
+    let (matcher, cmd) = grok_snippet();
+    assert_eq!(matcher, "Bash");
+    assert_eq!(cmd, "muzzle hook grok");
     let line = "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo test --workspace'";
-    assert_eq!(
-        reply(&cmd, "cursor-shell-match.json"),
-        json!({"updated_input": {"command": line}})
-    );
+    let r = reply(&cmd, "grok-shell-match.json");
+    assert_eq!(r["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(r["hookSpecificOutput"]["updatedInput"]["command"], line);
+    assert!(r["hookSpecificOutput"].get("permissionDecision").is_none());
     let mut rerun: Value =
-        serde_json::from_str(&read("tests/fixtures/hooks/cursor-shell-match.json")).unwrap();
+        serde_json::from_str(&read("tests/fixtures/hooks/grok-shell-match.json")).unwrap();
     rerun["tool_input"]["command"] = json!(line);
     let home = tempfile::tempdir().unwrap();
     let out = run_hook(&cmd, home.path(), &rerun.to_string());
@@ -241,7 +232,7 @@ fn cursor_snippet_rewrites_in_place_and_passes_the_rewrite() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({})
     );
-    assert_eq!(reply(&cmd, "cursor-shell-nomatch.json"), json!({}));
+    assert_eq!(reply(&cmd, "grok-shell-nomatch.json"), json!({}));
 }
 
 #[test]
@@ -254,10 +245,9 @@ fn snippets_never_block_when_muzzle_cannot_answer() {
         "claude-code.hooks.json",
         "codex.hooks.json",
         "muse.hooks.json",
+        "grok.hooks.json",
     ]
-    .map(|f| (f, snippet(f).1))
-    .into_iter()
-    .chain([("cursor.hooks.json", cursor_snippet())]);
+    .map(|f| (f, snippet(f).1));
     for (file, cmd) in cmds {
         let out = run_hook(&cmd, home.path(), "not json");
         assert_eq!(out.status.code(), Some(1), "{file}: {out:?}");
@@ -303,7 +293,7 @@ fn docs_carry_the_allow_warning_and_the_snippets() {
         "claude-code.hooks.json",
         "codex.hooks.json",
         "muse.hooks.json",
-        "cursor.hooks.json",
+        "grok.hooks.json",
     ]
     .iter()
     .map(|f| {

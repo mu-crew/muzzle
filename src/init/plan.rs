@@ -54,11 +54,11 @@ pub const TARGETS: [Target; 4] = [
         extra: &[("statusMessage", "muzzle: matching the command")],
     },
     Target {
-        harness: "cursor-agent",
-        shape: Shape::Flat,
-        event: "preToolUse",
-        matcher: Some("^Shell$"),
-        command: "muzzle hook cursor",
+        harness: "grok",
+        shape: Shape::Grouped,
+        event: "PreToolUse",
+        matcher: Some("Bash"),
+        command: "muzzle hook grok",
         extra: &[],
     },
     Target {
@@ -366,10 +366,10 @@ mod tests {
             out.contains(r#""statusMessage":"muzzle: matching the command""#),
             "{out}"
         );
-        let (_, out) = settle("cursor-agent", "{}");
+        let (_, out) = settle("grok", "{}");
         assert_eq!(
             out,
-            r#"{"version":1,"hooks":{"preToolUse":[{"matcher":"^Shell$","command":"muzzle hook cursor"}]}}"#
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"muzzle hook grok"}]}]}}"#
         );
         let (_, out) = settle("muse", r#"{"model":"m"}"#);
         assert_eq!(
@@ -448,61 +448,12 @@ mod tests {
     }
 
     #[test]
-    fn cursor_keeps_its_version_and_other_events() {
-        let before = r#"{"version":2,"hooks":{"stop":[{"command":"murmur hook cursor-agent"}],"preToolUse":[{"command":"./guard.sh"}]}}"#;
-        let (p, out) = settle("cursor-agent", before);
-        assert_eq!(p.added, ["preToolUse"]);
-        assert_eq!(
-            out,
-            before.replace(
-                r#"{"command":"./guard.sh"}"#,
-                r#"{"command":"./guard.sh"},{"matcher":"^Shell$","command":"muzzle hook cursor"}"#
-            )
-        );
-        // An emptied event goes; the version stays.
-        let (p, out) = settle(
-            "cursor-agent",
-            r#"{"version":1,"hooks":{"stop":[{"command":"muzzle hook cursor"}]}}"#,
-        );
-        assert_eq!(p.removed, ["stop: muzzle hook cursor"]);
-        assert_eq!(
-            out,
-            r#"{"version":1,"hooks":{"preToolUse":[{"matcher":"^Shell$","command":"muzzle hook cursor"}]}}"#
-        );
-    }
-
-    #[test]
-    fn cursor_migrates_from_before_shell_execution() {
-        let (p, out) = settle(
-            "cursor-agent",
-            r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"muzzle hook cursor"}]}}"#,
-        );
-        assert_eq!(p.removed, ["beforeShellExecution: muzzle hook cursor"]);
-        assert_eq!(p.added, ["preToolUse"]);
-        assert_eq!(
-            out,
-            r#"{"version":1,"hooks":{"preToolUse":[{"matcher":"^Shell$","command":"muzzle hook cursor"}]}}"#
-        );
-    }
-
-    #[test]
-    fn cursor_replaces_a_missing_or_wrong_matcher() {
-        for handler in [
-            r#"{"command":"muzzle hook cursor"}"#,
-            r#"{"matcher":"Shell","command":"muzzle hook cursor"}"#,
-            r#"{"matcher":"Read","command":"muzzle hook cursor"}"#,
-        ] {
-            let before = format!(
-                r#"{{"version":3,"hooks":{{"preToolUse":[{{"command":"./guard.sh"}},{handler}]}}}}"#
-            );
-            let (p, out) = settle("cursor-agent", &before);
-            assert_eq!(p.removed, ["preToolUse: muzzle hook cursor"], "{handler}");
-            assert_eq!(p.added, ["preToolUse"], "{handler}");
-            assert_eq!(
-                out,
-                r#"{"version":3,"hooks":{"preToolUse":[{"command":"./guard.sh"},{"matcher":"^Shell$","command":"muzzle hook cursor"}]}}"#
-            );
-        }
+    fn grok_keeps_other_events_and_replaces_stray_muzzle() {
+        let before = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mu hook stop grok"}]}]}}"#;
+        let (p, out) = settle("grok", before);
+        assert_eq!(p.added, ["PreToolUse"]);
+        assert!(out.contains(r#""command":"muzzle hook grok""#), "{out}");
+        assert!(out.contains(r#""command":"mu hook stop grok""#), "{out}");
     }
 
     #[test]

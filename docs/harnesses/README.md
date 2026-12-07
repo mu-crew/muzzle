@@ -10,7 +10,7 @@ extension ships in the npm package and isn't covered here.
 | Claude Code | [`claude-code.hooks.json`](claude-code.hooks.json) | yes: `tests/harnesses.rs` |
 | Codex | [`codex.hooks.json`](codex.hooks.json) | yes: `tests/harnesses.rs` |
 | Muse Code | [`muse.hooks.json`](muse.hooks.json) | yes: `tests/harnesses.rs`, derived payloads |
-| cursor-agent | [`cursor.hooks.json`](cursor.hooks.json) | yes: `tests/harnesses.rs`, derived payloads |
+| Grok | [`grok.hooks.json`](grok.hooks.json) | yes: `tests/harnesses.rs` |
 | opencode | [`examples/opencode-muzzle.ts`](../../examples/opencode-muzzle.ts) | **no** (D23) |
 | aider, cron, humans | wrap by hand | n/a |
 
@@ -45,7 +45,7 @@ non-blocking error and runs the call unchanged. `muzzle hook` itself never
 exits 2, which they all read as "block". clap does, on a usage error: a
 hook command edited to an unknown harness name, or with the name left off,
 blocks every shell call. Keep the shipped `muzzle hook claude`,
-`muzzle hook codex` and `muzzle hook cursor` lines as they are.
+`muzzle hook codex` and `muzzle hook grok` lines as they are.
 
 ## Warning: `allow` skips the harness's permission prompt
 
@@ -209,40 +209,33 @@ when Muse has a muzzle entry and the hook would read other rules than the
 run. Claude Code and Codex keep the variable, so their hooks read the moved
 config.
 
-## cursor-agent
+## Grok
 
-Merge [`cursor.hooks.json`](cursor.hooks.json) into `~/.cursor/hooks.json`
-(every project) or `<repo>/.cursor/hooks.json` (one repo):
+Merge [`grok.hooks.json`](grok.hooks.json) into `~/.grok/hooks/hooks.json`
+(or `$GROK_HOME/hooks/hooks.json`):
 
 ```json
 {
-  "version": 1,
   "hooks": {
-    "preToolUse": [
+    "PreToolUse": [
       {
-        "matcher": "^Shell$",
-        "command": "muzzle hook cursor"
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "muzzle hook grok"
+          }
+        ]
       }
     ]
   }
 }
 ```
 
-`preToolUse` takes `updated_input`, so `muzzle hook cursor` rewrites a
-matched `Shell` command in place to its `muzzle run …` line. It sets no
-`permission`, so cursor-agent's own permission and sandbox checks still run
-on the rewrite, and the agent needs no extra tool call. The matcher is an
-unanchored regex on the tool name, so it must be `^Shell$`: a bare `Shell`
-would also match `WriteShellStdin`. `muzzle init` writes this entry, and
-removes an older `beforeShellExecution` muzzle entry or a `preToolUse` one
-with a missing or different matcher. A legacy `beforeShellExecution` payload
-passes (`{}`). An unmatched command, or one that already runs muzzle, passes
-the same way.
-
-A positive `tool_input.timeout` (milliseconds) becomes `--run-timeout`.
-Cursor's 30 s default foreground timeout applies when the payload has none,
-and it still counts the queue wait: a command queued past it is aborted by
-cursor-agent, so raise `timeout` for long gates.
+Grok aliases the `Bash` matcher to `run_terminal_command` (and `Shell` under
+the Cursor preset). `muzzle hook grok` rewrites matched commands in place via
+`hookSpecificOutput.updatedInput` without setting `permissionDecision`, so
+Grok's own permission and sandbox checks still run.
 
 ## opencode (untested)
 
@@ -290,5 +283,5 @@ check by hand:
 ```sh
 muzzle hook claude < tests/fixtures/hooks/claude-bash-match.json
 muzzle hook claude < tests/fixtures/hooks/muse-bash-match.json
-muzzle hook cursor < tests/fixtures/hooks/cursor-shell-match.json
+muzzle hook grok < tests/fixtures/hooks/grok-shell-match.json
 ```
