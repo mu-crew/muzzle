@@ -82,15 +82,9 @@ jobs:
       # Trusted publishing (OIDC) needs npm 11.5.1+; older npm fails with a
       # misleading 404.
       - run: npm install -g npm@^11.5.1
-      - name: Publish npm packages
-        # ./ prefix: npm reads a bare `npm/muzzle` as the GitHub repo npm/muzzle.
-        run: |
-          for package in muzzle-linux-x64 muzzle-linux-arm64 muzzle-darwin-arm64; do
-            npm publish "./npm/$package" --access public
-          done
-          npm publish ./npm/muzzle --access public
-      # The GitHub release goes before the crate, so a crates.io failure
-      # still leaves a release with the tarballs.
+      # Create or update the GitHub release (with tarballs) before npm and
+      # crates.io publishes so a registry auth failure still leaves the release
+      # and assets in place and re-runs are idempotent.
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,8 +95,20 @@ jobs:
           done
           sha256sum muzzle-*-"$version".tar.gz > SHA256SUMS
           python3 scripts/changelog-section.py CHANGELOG.md "$version" > notes.md
-          gh release create "$GITHUB_REF_NAME" --title "muzzle $version" --notes-file notes.md --verify-tag \
-            muzzle-*-"$version".tar.gz SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "muzzle $version" --notes-file notes.md
+            gh release upload "$GITHUB_REF_NAME" --clobber muzzle-*-"$version".tar.gz SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --title "muzzle $version" --notes-file notes.md --verify-tag \
+              muzzle-*-"$version".tar.gz SHA256SUMS
+          fi
+      - name: Publish npm packages
+        # ./ prefix: npm reads a bare `npm/muzzle` as the GitHub repo npm/muzzle.
+        run: |
+          for package in muzzle-linux-x64 muzzle-linux-arm64 muzzle-darwin-arm64; do
+            npm publish "./npm/$package" --access public
+          done
+          npm publish ./npm/muzzle --access public
       - uses: rust-lang/crates-io-auth-action@v1
         id: crates-io
       - name: Publish crate
