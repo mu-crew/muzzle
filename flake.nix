@@ -38,6 +38,13 @@
 
           strictDeps = true;
 
+          # pi package directory (no node/npm needed): pi install $out/share/pi/muzzle
+          postInstall = ''
+            mkdir -p $out/share/pi/muzzle
+            cp npm/muzzle/package.json $out/share/pi/muzzle/
+            cp -r npm/muzzle/extension npm/muzzle/skills $out/share/pi/muzzle/
+          '';
+
           # Integration tests spawn process groups and call ps (blocked in the
           # macOS Nix sandbox); the full suite runs in CI via nix develop.
           doCheck = false;
