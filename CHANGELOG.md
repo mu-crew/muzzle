@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.1
+
+Added:
+
+- Nix package installs the `pi` extension and skill into `share/pi/muzzle`, so `pi install <profile>/share/pi/muzzle` needs no npm.
+
 ## 0.5.0
 
 Changed:
