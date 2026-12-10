@@ -72,10 +72,19 @@ pub fn command_spans(text: &str) -> Vec<Vec<(String, usize)>> {
         .collect()
 }
 
+/// Cap on nested command-substitution recursion (`$(...)` / `` `...` ``)
+/// so adversarial or malformed input cannot overflow the stack.
+const MAX_SUBST_DEPTH: usize = 64;
+
 fn lex(text: &str) -> Lexer {
+    lex_depth(text, 0)
+}
+
+fn lex_depth(text: &str, depth: usize) -> Lexer {
     let mut lx = Lexer {
         chars: text.chars().collect(),
         at: 0,
+        depth,
         out: Vec::new(),
         starts: Vec::new(),
         words: Vec::new(),
@@ -84,6 +93,7 @@ fn lex(text: &str) -> Lexer {
         cur: Pending::default(),
         queue: Vec::new(),
         lifted: false,
+        quoted: false,
     };
     lx.run();
     lx
@@ -92,6 +102,7 @@ fn lex(text: &str) -> Lexer {
 struct Lexer {
     chars: Vec<char>,
     at: usize,
+    depth: usize,
     out: Vec<Vec<String>>,
     /// Char index in the text where each word of `out` starts.
     starts: Vec<Vec<usize>>,
@@ -105,6 +116,8 @@ struct Lexer {
     queue: Vec<Queued>,
     /// Set when a substitution was lifted out of the word being read.
     lifted: bool,
+    /// Set when the word being read contained any quotes.
+    quoted: bool,
 }
 
 #[derive(Default)]
@@ -200,6 +213,7 @@ impl Lexer {
                 _ => {
                     let start = self.at;
                     self.lifted = false;
+                    self.quoted = false;
                     let w = self.word();
                     let raw = &self.chars[start..self.at];
                     // `2>file`: digits as written, glued to a redirect, are
@@ -215,14 +229,11 @@ impl Lexer {
                         if self.lifted {
                             self.cur.dynamic.push(self.words.len() - 1);
                         }
-                    } else if !self.words.is_empty()
-                        && !raw.is_empty()
-                        && raw.iter().all(|c| matches!(c, '\'' | '"'))
-                    {
+                    } else if !self.words.is_empty() && self.quoted && !self.lifted {
                         // An empty `''` operand is still an argument
-                        // (`python3 -c '' x`), though it never names a
-                        // command; empty after a substitution was lifted
-                        // out stays dropped.
+                        // (`python3 -c '' x`, `printf '%s' ''\`), though it
+                        // never names a command; empty after a substitution
+                        // was lifted out stays dropped.
                         self.words.push(w);
                         self.word_starts.push(start);
                     }
@@ -354,15 +365,16 @@ impl Lexer {
         while let Some(c) = self.peek(0) {
             match c {
                 ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => break,
-                '\\' => {
-                    match self.peek(1) {
-                        Some('\n') => {}
-                        Some(n) => w.push(n),
-                        None => {}
+                '\\' => match self.peek(1) {
+                    Some('\n') => self.at += 2,
+                    Some(n) => {
+                        w.push(n);
+                        self.at += 2;
                     }
-                    self.at += 2;
-                }
+                    None => self.at += 1,
+                },
                 '\'' => {
+                    self.quoted = true;
                     self.at += 1;
                     while let Some(c) = self.peek(0) {
                         self.at += 1;
@@ -373,6 +385,7 @@ impl Lexer {
                     }
                 }
                 '"' => {
+                    self.quoted = true;
                     self.at += 1;
                     while let Some(c) = self.peek(0) {
                         match c {
@@ -398,22 +411,24 @@ impl Lexer {
                 // inside. Other escapes keep their backslash: no command
                 // word needs `\n` decoded.
                 '$' if self.peek(1) == Some('\'') => {
+                    self.quoted = true;
                     self.at += 2;
                     while let Some(c) = self.peek(0) {
                         self.at += 1;
                         match c {
                             '\'' => break,
-                            '\\' => {
-                                match self.peek(0) {
-                                    Some(e @ ('\'' | '\\')) => w.push(e),
-                                    Some(e) => {
-                                        w.push('\\');
-                                        w.push(e);
-                                    }
-                                    None => {}
+                            '\\' => match self.peek(0) {
+                                Some(e @ ('\'' | '\\')) => {
+                                    w.push(e);
+                                    self.at += 1;
                                 }
-                                self.at += 1;
-                            }
+                                Some(e) => {
+                                    w.push('\\');
+                                    w.push(e);
+                                    self.at += 1;
+                                }
+                                None => {}
+                            },
                             _ => w.push(c),
                         }
                     }
@@ -458,10 +473,11 @@ impl Lexer {
             }
             self.at += 1;
         }
-        let inner: String = self.chars[start..self.at.min(self.chars.len())]
-            .iter()
-            .collect();
-        self.at += 1;
+        self.at = self.at.min(self.chars.len());
+        let inner: String = self.chars[start..self.at].iter().collect();
+        if self.peek(0) == Some(')') {
+            self.at += 1;
+        }
         self.lift(&inner, start);
     }
 
@@ -471,16 +487,21 @@ impl Lexer {
         while self.peek(0).is_some_and(|c| c != '`') {
             self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
         }
-        let end = self.at.min(self.chars.len());
-        let inner: String = self.chars[start..end].iter().collect();
-        self.at += 1;
+        self.at = self.at.min(self.chars.len());
+        let inner: String = self.chars[start..self.at].iter().collect();
+        if self.peek(0) == Some('`') {
+            self.at += 1;
+        }
         self.lift(&inner, start);
     }
 
     /// Add the commands of a substitution whose text starts at `offset`.
     fn lift(&mut self, inner: &str, offset: usize) {
         self.lifted = true;
-        let lx = lex(inner);
+        if self.depth >= MAX_SUBST_DEPTH {
+            return;
+        }
+        let lx = lex_depth(inner, self.depth + 1);
         self.out.extend(lx.out);
         self.meta.extend(lx.meta);
         self.starts.extend(
@@ -1450,5 +1471,73 @@ mod tests {
         ] {
             assert!(!runs_muzzle(cmd), "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn truncated_escapes_and_substitutions_at_eof_do_not_panic() {
+        for (cmd, expected) in [
+            ("echo \\", vec![words(&["echo"])]),
+            ("\\", vec![]),
+            ("echo $'abc\\", vec![words(&["echo", "abc"])]),
+            (
+                "echo $(cargo test",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            (
+                "echo $(cargo test\\",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            ("echo $(x $'a\\", vec![words(&["x", "a"]), words(&["echo"])]),
+            (
+                "echo $(x \"a\\",
+                vec![words(&["x", "a\\"]), words(&["echo"])],
+            ),
+            (
+                "echo \"$(cargo test",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            (
+                "echo `cargo test",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            (
+                "echo `cargo test\\",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            (
+                "echo \"`cargo test",
+                vec![words(&["cargo", "test"]), words(&["echo"])],
+            ),
+            ("echo >\\", vec![words(&["echo"])]),
+            ("cat <<\\", vec![words(&["cat"])]),
+            ("cat <<<\\", vec![words(&["cat"])]),
+            (
+                "printf '%s' a ''\\",
+                vec![words(&["printf", "%s", "a", ""])],
+            ),
+            (
+                "printf '%s' a \"\"\\",
+                vec![words(&["printf", "%s", "a", ""])],
+            ),
+        ] {
+            assert_eq!(commands(cmd), expected, "{cmd:?}");
+            let full = commands_full(cmd);
+            assert_eq!(full.len(), expected.len(), "{cmd:?}");
+            for span_cmd in command_spans(cmd) {
+                for (_, off) in span_cmd {
+                    assert!(cmd.is_char_boundary(off), "{cmd:?} offset {off}");
+                }
+            }
+        }
+        // Verify lifted byte offsets with multi-byte UTF-8 and trailing `\`.
+        let utf8 = "echo é $(cargo test\\";
+        let spans = command_spans(utf8);
+        assert_eq!(spans[0][0], ("cargo".into(), utf8.find("cargo").unwrap()));
+        assert_eq!(spans[0][1], ("test".into(), utf8.find("test").unwrap()));
+        // Verify redirect metadata for here-string ending in `\`.
+        assert_eq!(commands_full("cat <<<\\")[0].stdin, Some(String::new()));
+        // Deeply nested `$(` must not overflow the stack.
+        let deep = "$(".repeat(10_000);
+        assert!(commands(&deep).is_empty());
     }
 }
