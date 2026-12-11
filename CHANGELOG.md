@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.2
+
+Fixed:
+
+- Keep the shell lexer cursor in bounds at EOF and cap nested command-substitution depth.
+
 ## 0.5.1
 
 Added:
