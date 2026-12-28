@@ -178,8 +178,7 @@ pub fn view(
     // Before pruning, as in `Store::update`: the next run expires on the
     // raw file, dead entries included.
     state.budget = state.live_budget(now_ms);
-    let stored = state.budget.is_some();
-    let b = state.resolve_budget(reading, if stored { None } else { config_slots });
+    let b = state.current_budget(reading, config_slots);
     // Same floor as `admit`: a 0 budget still runs one job alone (D8).
     let budget = b.budget.max(1);
     state.waiters.retain(|w| live.alive(w.pid, w.start));

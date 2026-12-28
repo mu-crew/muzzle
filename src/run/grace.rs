@@ -114,7 +114,7 @@ impl Watch {
     fn promote(&self, store: &Store, wanted: u32) -> anyhow::Result<Promotion> {
         let mut out = None;
         store.update(now_ms(), |s| {
-            let budget = s.resolve_budget(self.reading, self.config_slots);
+            let budget = s.current_budget(self.reading, self.config_slots);
             let slots = reading_budget_cap(wanted, self.max_slots, budget.budget);
             let ticket = s.next_ticket;
             s.next_ticket += 1;

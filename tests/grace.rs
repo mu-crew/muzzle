@@ -253,6 +253,25 @@ fn a_cpu_burner_promotes_holds_slots_and_is_logged() {
     assert!(r["waited_s"].as_f64().unwrap() == 0.0);
 }
 
+/// #3, D17a: a promotion doesn't write this run's `slots =` over the stored
+/// budget, which a newer run may have set.
+#[test]
+fn a_promotion_keeps_the_stored_budget_over_config_slots() {
+    let env = Env::new();
+    std::fs::write(env.config.join("muzzle/config.toml"), "slots = 8\n").unwrap();
+    let out = env
+        .grace(
+            &["--grace", "0.5", "--grace-cpu", "0.1"],
+            "r.json",
+            &burn(3),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(env.report("r.json")["promoted"], true);
+    assert_eq!(env.state().budget.unwrap().budget, 4);
+}
+
 #[test]
 fn an_inner_run_is_not_swallowed_by_a_grace_holder() {
     let env = Env::new();

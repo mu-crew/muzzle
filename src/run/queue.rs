@@ -64,7 +64,7 @@ impl Queue<'_> {
             // precedes the release that freed its slots, and `--report`'s
             // `admitted_ms` can be compared with another run's `released_ms`.
             let now = now_ms();
-            let budget = s.resolve_budget(self.reading, self.config_slots);
+            let budget = s.current_budget(self.reading, self.config_slots);
             // A holder's scope is named for its muzzle; after a handoff the
             // keeper resets it itself. `enforced` isn't checked: it is set
             // just after spawn, and a kill in that window is the case here.

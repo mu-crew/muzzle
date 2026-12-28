@@ -80,6 +80,16 @@ impl Env {
             .collect()
     }
 
+    /// Rewrite the config with a top-level `slots =` (D17a).
+    fn set_config_slots(&self, slots: u32) {
+        let text = format!("slots = {slots}\n{CONFIG}");
+        std::fs::write(self.config.join("muzzle/config.toml"), text).unwrap();
+    }
+
+    fn stored_budget(&self) -> u32 {
+        self.state().budget.expect("a stored budget").budget
+    }
+
     fn file(&self, name: &str) -> PathBuf {
         self.scratch.join(name)
     }
@@ -834,6 +844,85 @@ fn stale_muzzle_hold_queues_normally() {
     assert_eq!(out.status.code(), Some(75), "{out:?}");
     kill(-(hog.id() as i32), libc::SIGKILL);
     hog.wait().unwrap();
+}
+
+/// A leader holding `slots` with `sleep 30`, admitted or still queued.
+fn sleeper(env: &Env, slots: &str) -> Child {
+    env.leader(&["--slots", slots, "--", "sleep", "30"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// A run under the config as it now is: it replaces the stored budget at
+/// enqueue (D17a), then gives up while queued.
+fn enqueue_and_give_up(env: &Env) {
+    let out = env
+        .cmd(&["--slots", "4", "--timeout", "1", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+}
+
+fn stop_children(children: &mut [Child]) {
+    for c in children {
+        kill(c.id() as i32, libc::SIGTERM);
+        c.wait().unwrap();
+    }
+}
+
+/// #3, D17a: waiters that started under `slots = 4` don't write it back
+/// over the lower budget a newer run stored.
+#[test]
+fn lowering_config_slots_binds_older_waiters() {
+    let env = Env::new();
+    env.set_config_slots(4);
+    let mut hog = env.hog("30");
+    let mut jobs = [sleeper(&env, "2"), sleeper(&env, "2")];
+    assert!(eventually(Duration::from_secs(10), || waiters(&env) == 2));
+    env.set_config_slots(2);
+    enqueue_and_give_up(&env);
+    // Several polls of the older waiters.
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(env.stored_budget(), 2);
+    kill(hog.id() as i32, libc::SIGTERM);
+    hog.wait().unwrap();
+    assert!(eventually(Duration::from_secs(10), || env.state().held() == 2));
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(env.state().held(), 2, "over-admitted");
+    assert_eq!(waiters(&env), 1);
+    assert_eq!(env.stored_budget(), 2);
+    stop_children(&mut jobs);
+}
+
+/// #3, D17a: the same for a raise: a waiter that started under `slots = 2`
+/// is admitted under the higher budget a newer run stored.
+#[test]
+fn raising_config_slots_admits_older_waiters() {
+    let env = Env::new();
+    env.set_config_slots(2);
+    let mut jobs = vec![sleeper(&env, "2")];
+    assert!(eventually(Duration::from_secs(10), || env.state().held() == 2));
+    jobs.extend([sleeper(&env, "2"), sleeper(&env, "2")]);
+    assert!(eventually(Duration::from_secs(10), || waiters(&env) == 2));
+    env.set_config_slots(4);
+    enqueue_and_give_up(&env);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(env.stored_budget(), 4);
+    assert_eq!(env.state().held(), 4);
+    // The second older waiter takes the freed slots beside the first.
+    let mut first = jobs.remove(0);
+    kill(first.id() as i32, libc::SIGTERM);
+    first.wait().unwrap();
+    assert!(
+        eventually(Duration::from_secs(10), || waiters(&env) == 0
+            && env.state().held() == 4),
+        "{:?}",
+        env.state()
+    );
+    assert_eq!(env.stored_budget(), 4);
+    stop_children(&mut jobs);
 }
 
 #[test]
