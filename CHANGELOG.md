@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.5.3
+
+Fixed:
+
+- **macOS sandbox liveness (#2):** treat `EPERM`/`EACCES` from `proc_pidinfo` as alive for queue, `status`, and `drop --dead` liveness (`proc::is_alive_or_unreadable`) while keeping pre-signal checks strict; clear `errno` before `proc_listpids`/`proc_listallpids` so denied listings return an error instead of an empty group; make `drop --kill` refuse on a group-listing error; clear `orphan_*` clocks when a holder is seen alive again.
+- **Stored budget preservation on `slots =` edits (#3):** keep `state.budget` on queue polls, `--grace` promotions, and `status` (`State::current_budget`) so older waiters and grace runs do not write stale startup `slots =` values back over a newer run's budget (D17a).
+
 ## 0.5.2
 
 Fixed:
