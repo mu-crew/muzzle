@@ -11,12 +11,19 @@ use super::{CgroupFigures, Pid, StartTime, Stat};
 /// `ru_maxrss` is in KiB on Linux.
 pub(super) const MAXRSS_UNIT: u64 = 1024;
 
-/// Parse `/proc/<pid>/stat`. `None` when the process is gone or a zombie.
-pub(super) fn stat(pid: Pid) -> Option<Stat> {
+/// Parse `/proc/<pid>/stat`. `Err(errno)` when unreadable; a process that is
+/// gone or a zombie reads as `ENOENT` or `ESRCH`.
+pub(super) fn read_stat(pid: Pid) -> Result<Stat, i32> {
     if pid <= 0 {
-        return None;
+        return Err(libc::ESRCH);
     }
-    parse_stat(&fs::read(format!("/proc/{pid}/stat")).ok()?)
+    let text = fs::read(format!("/proc/{pid}/stat"))
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::ESRCH))?;
+    parse_stat(&text).ok_or(libc::ESRCH)
+}
+
+pub(super) fn stat(pid: Pid) -> Option<Stat> {
+    read_stat(pid).ok()
 }
 
 /// The fields after comm, split after the last ')' (comm may hold spaces and

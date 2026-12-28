@@ -188,10 +188,15 @@ pub fn admit_with(
     for mut h in std::mem::take(&mut state.holders) {
         if !holds(&h, live) {
             dead.push((h, Killed::Holder));
-        } else if let Some(k) = is_orphaned(&h, live)
-            .then(|| orphan_check(&mut h, now_ms, live, cfg))
-            .flatten()
-        {
+        } else if !is_orphaned(&h, live) {
+            // Seen alive again: the earlier orphaned sighting was wrong, and
+            // its clock must not count towards a later TTL or idle release.
+            h.orphan_since_ms = None;
+            h.orphan_active_ms = None;
+            h.orphan_sample_ms = None;
+            h.orphan_procs = None;
+            kept.push(h);
+        } else if let Some(k) = orphan_check(&mut h, now_ms, live, cfg) {
             dead.push((h, k));
         } else {
             kept.push(h);
@@ -888,6 +893,28 @@ mod tests {
         }
         assert_eq!(s.holders.len(), 1);
         assert_eq!(s.holders[0].orphan_since_ms, None);
+    }
+
+    #[test]
+    fn g1_holder_seen_alive_again_loses_its_orphan_clocks() {
+        let (s, mut live) = orphan(vec![pc(7, 5)]);
+        let s = admit(s, 1_000, &live).state;
+        assert!(s.holders[0].orphan_since_ms.is_some());
+        assert!(s.holders[0].orphan_procs.is_some());
+        let muzzle = (s.holders[0].pid, s.holders[0].start);
+        live.procs.insert(muzzle);
+        let s = admit(s, 2_000, &live).state;
+        let h = &s.holders[0];
+        assert_eq!(h.orphan_since_ms, None);
+        assert_eq!(h.orphan_active_ms, None);
+        assert_eq!(h.orphan_sample_ms, None);
+        assert_eq!(h.orphan_procs, None);
+        // A second transient sighting, past the idle limit since the first,
+        // starts afresh.
+        live.procs.remove(&muzzle);
+        let out = admit(s, 500_000, &live);
+        assert_eq!(out.state.holders.len(), 1);
+        assert_eq!(out.state.holders[0].orphan_since_ms, Some(2_000));
     }
 
     #[test]

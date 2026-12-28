@@ -155,7 +155,8 @@ struct ProcLive;
 
 impl Liveness for ProcLive {
     fn alive(&self, pid: u32, start: u64) -> bool {
-        proc::is_alive(pid as Pid, start)
+        // Unreadable (a sandboxed caller) keeps the entry, as for the group.
+        proc::is_alive_or_unreadable(pid as Pid, start)
     }
     fn group_alive(&self, pgid: u32) -> bool {
         // An unreadable process table keeps the claim: freeing slots a live
