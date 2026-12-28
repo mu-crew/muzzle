@@ -78,7 +78,38 @@ pub fn pgid(pid: Pid) -> Option<Pid> {
 /// Zombies count as dead: they hold no resources and a dead muzzle may sit
 /// unreaped under a parent that never waits.
 pub fn is_alive(pid: Pid, start: StartTime) -> bool {
-    start_time(pid) == Some(start)
+    alive_strict(imp::read_stat(pid), start)
+}
+
+fn alive_strict(read: Result<Stat, i32>, start: StartTime) -> bool {
+    matches!(read, Ok(s) if s.start == start)
+}
+
+/// [`is_alive`] for deciding whether to *free* a claim: a process we aren't
+/// allowed to inspect (EPERM/EACCES: a Seatbelt sandbox denying
+/// `process-info*`, or `hidepid`) counts as alive, because freeing a live
+/// job's slots or dropping a live waiter is the worse error. Never use it
+/// before signalling: without a start stamp the pid may be a recycled one.
+pub fn is_alive_or_unreadable(pid: Pid, start: StartTime) -> bool {
+    alive_or_unreadable(imp::read_stat(pid), start)
+}
+
+fn alive_or_unreadable(read: Result<Stat, i32>, start: StartTime) -> bool {
+    match read {
+        Ok(s) => s.start == start,
+        Err(errno) => matches!(errno, libc::EPERM | libc::EACCES),
+    }
+}
+
+/// The count from a libproc listing call. libproc reports a denied listing as
+/// 0 with errno set, not -1, so the caller clears errno before the call: an
+/// empty group returns 0 and leaves it 0.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only libproc does this
+fn listed_count(n: libc::c_int, errno: i32) -> io::Result<usize> {
+    if n < 0 || (n == 0 && errno != 0) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    Ok(n as usize)
 }
 
 /// The live (non-zombie) members of process group `pgid` (D16). Empty when
@@ -628,6 +659,54 @@ mod tests {
         assert!(listed_member(Err(libc::EPERM), 9));
         assert!(!listed_member(Err(libc::ESRCH), 9));
         assert!(!listed_member(Err(0), 9));
+    }
+
+    #[test]
+    fn unreadable_is_alive_only_for_the_conservative_check() {
+        let s = Stat {
+            ppid: 1,
+            pgid: 9,
+            start: 5,
+        };
+        assert!(alive_strict(Ok(s), 5));
+        assert!(alive_or_unreadable(Ok(s), 5));
+        // Readable with another start stamp: a recycled pid.
+        assert!(!alive_strict(Ok(s), 6));
+        assert!(!alive_or_unreadable(Ok(s), 6));
+        // EPERM/EACCES: strict refuses (unsafe before kill); conservative keeps the claim.
+        assert!(!alive_strict(Err(libc::EPERM), 5));
+        assert!(alive_or_unreadable(Err(libc::EPERM), 5));
+        assert!(!alive_strict(Err(libc::EACCES), 5));
+        assert!(alive_or_unreadable(Err(libc::EACCES), 5));
+        // ESRCH / unknown: dead under both.
+        assert!(!alive_strict(Err(libc::ESRCH), 5));
+        assert!(!alive_or_unreadable(Err(libc::ESRCH), 5));
+        assert!(!alive_strict(Err(0), 5));
+        assert!(!alive_or_unreadable(Err(0), 5));
+    }
+
+    #[test]
+    fn conservative_liveness_agrees_with_strict_on_readable_processes() {
+        let mut child = spawn("sleep 30");
+        let pid = pid_of(&child);
+        let start = start_time(pid).unwrap();
+        assert!(is_alive_or_unreadable(pid, start));
+        assert!(!is_alive_or_unreadable(pid, start + 1));
+        kill(pid, libc::SIGKILL);
+        child.wait().unwrap();
+        assert!(!is_alive_or_unreadable(pid, start));
+    }
+
+    #[test]
+    fn a_zero_listing_is_an_error_only_with_errno() {
+        assert_eq!(listed_count(3, 0).unwrap(), 3);
+        // A stale errno doesn't spoil a non-empty listing.
+        assert_eq!(listed_count(3, libc::EPERM).unwrap(), 3);
+        assert_eq!(listed_count(0, 0).unwrap(), 0);
+        for n in [0, -1] {
+            let err = listed_count(n, libc::EPERM).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+        }
     }
 
     #[test]

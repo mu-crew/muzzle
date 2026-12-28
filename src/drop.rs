@@ -87,8 +87,10 @@ fn select(
     Ok(out)
 }
 
+/// Unreadable counts as live, so `--dead` inside a sandbox doesn't drop
+/// other sessions' running jobs. Signalling uses the strict check.
 fn is_live(h: &Holder) -> bool {
-    !h.kept && proc::is_alive(h.pid as proc::Pid, h.start)
+    !h.kept && proc::is_alive_or_unreadable(h.pid as proc::Pid, h.start)
 }
 
 /// The `runs.jsonl` line for a dropped holder; the run ends now.
@@ -200,8 +202,13 @@ fn snapshot(h: &Holder, pgid: proc::Pid) -> Result<Vec<Member>, String> {
     }
     // A member's stamp is read, then its group re-checked, so a pid that
     // left and was recycled between listing and reading is dropped.
-    let all: Vec<(proc::Pid, proc::StartTime)> = proc::group_members(pgid)
-        .unwrap_or_default()
+    let members = proc::group_members(pgid).map_err(|e| {
+        format!(
+            "ticket {}: cannot list process group {pgid} ({e}); not signalling. Drop it without --kill",
+            h.ticket
+        )
+    })?;
+    let all: Vec<(proc::Pid, proc::StartTime)> = members
         .into_iter()
         .filter_map(|p| {
             let s = proc::start_time(p)?;

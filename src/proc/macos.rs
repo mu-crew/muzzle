@@ -59,10 +59,13 @@ fn pidinfo<T>(pid: Pid, flavor: libc::c_int) -> Result<T, i32> {
 /// the caller is root, which hid a setuid `sudo` in the job's group.
 ///
 /// `Err(errno)` when unreadable. EPERM still means the process exists (as
-/// `kill(pid, 0) == EPERM` does): `group_members` keeps such a listed pid
-/// (see `super::listed_member`), while `stat` reads it as `None`, because
-/// without a start stamp it can't be told apart from a recycled pid.
-fn read_stat(pid: Pid) -> Result<Stat, i32> {
+/// `kill(pid, 0) == EPERM` does), also for these flavors inside a Seatbelt
+/// sandbox that denies `process-info*`; a dead or zombie pid is ESRCH there
+/// too. `group_members` keeps such a listed pid (see `super::listed_member`)
+/// and `super::is_alive_or_unreadable` keeps its claim, while `stat` reads it
+/// as `None`, because without a start stamp it can't be told apart from a
+/// recycled pid.
+pub(super) fn read_stat(pid: Pid) -> Result<Stat, i32> {
     if pid <= 0 {
         return Err(libc::ESRCH);
     }
@@ -82,6 +85,18 @@ pub(super) fn stat(pid: Pid) -> Option<Stat> {
     read_stat(pid).ok()
 }
 
+/// So that a 0 from a listing call can be read by `super::listed_count`.
+fn clear_errno() {
+    // SAFETY: `__error` returns this thread's errno slot.
+    unsafe { *libc::__error() = 0 };
+}
+
+/// `super::listed_count` with the errno the listing call just left.
+fn listed(n: libc::c_int) -> io::Result<usize> {
+    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    super::listed_count(n, errno)
+}
+
 pub(super) fn group_members(pgid: Pid) -> io::Result<Vec<Pid>> {
     if pgid <= 0 {
         return Ok(Vec::new());
@@ -92,18 +107,17 @@ pub(super) fn group_members(pgid: Pid) -> io::Result<Vec<Pid>> {
     loop {
         let mut buf: Vec<libc::c_int> = vec![0; cap];
         let bytes = (cap * mem::size_of::<libc::c_int>()) as libc::c_int;
+        clear_errno();
         // SAFETY: the buffer is `bytes` long.
         let n = unsafe {
             libc::proc_listpids(PROC_PGRP_ONLY, pgid as u32, buf.as_mut_ptr().cast(), bytes)
         };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n >= bytes {
+        let n = listed(n)?;
+        if n >= bytes as usize {
             cap *= 4;
             continue;
         }
-        buf.truncate(n as usize / mem::size_of::<libc::c_int>());
+        buf.truncate(n / mem::size_of::<libc::c_int>());
         // The kernel lists zombies too, and the group can change mid-call.
         buf.retain(|&pid| pid > 0 && super::listed_member(read_stat(pid), pgid));
         return Ok(buf);
@@ -164,17 +178,16 @@ pub(super) fn all_pids() -> io::Result<Vec<Pid>> {
     loop {
         let mut buf: Vec<libc::c_int> = vec![0; cap];
         let bytes = (cap * mem::size_of::<libc::c_int>()) as libc::c_int;
+        clear_errno();
         // SAFETY: the buffer is `bytes` long.
         let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let n = listed(n)?;
         // proc_listallpids returns a count of pids, not bytes.
-        if n as usize >= cap {
+        if n >= cap {
             cap *= 4;
             continue;
         }
-        buf.truncate(n as usize);
+        buf.truncate(n);
         buf.retain(|&p| p > 0);
         return Ok(buf);
     }
