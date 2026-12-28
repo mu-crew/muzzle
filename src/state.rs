@@ -299,9 +299,9 @@ impl State {
         self.holders.iter().map(|h| h.claim.slots).sum()
     }
 
-    /// D17a: the budget this run uses. A config `slots =` replaces the
-    /// stored values; otherwise stored values win over this process's own
-    /// reading, so a container and its host agree on one budget.
+    /// D17a: the budget at enqueue. A config `slots =` replaces the stored
+    /// values; otherwise stored values win over this process's own reading,
+    /// so a container and its host agree on one budget.
     pub fn resolve_budget(&mut self, reading: Budget, config_slots: Option<u32>) -> Budget {
         let budget = match (config_slots, self.budget) {
             (Some(slots), _) => Budget {
@@ -313,6 +313,18 @@ impl State {
         };
         self.budget = Some(budget);
         budget
+    }
+
+    /// D17a: the budget for everything after enqueue (polls, `--grace`
+    /// promotion, `status`). The stored values win, even over a config
+    /// `slots =`: this process read its config at startup, and a newer run
+    /// may have replaced the values since. With nothing stored, as
+    /// [`State::resolve_budget`].
+    pub fn current_budget(&mut self, reading: Budget, config_slots: Option<u32>) -> Budget {
+        match self.budget {
+            Some(stored) => stored,
+            None => self.resolve_budget(reading, config_slots),
+        }
     }
 
     /// D17a: the stored budget as the next [`Store::update`] at `now_ms`
@@ -744,6 +756,34 @@ mod tests {
         let got = state.resolve_budget(READING, Some(12));
         assert_eq!(got.budget, 12);
         assert_eq!(state.budget, Some(got));
+    }
+
+    #[test]
+    fn current_budget_keeps_the_stored_budget_over_config_slots() {
+        let mut state = State::default();
+        let stored = state.resolve_budget(READING, Some(12));
+        let other = Budget {
+            budget: 1,
+            cores: 2,
+            ram_per_slot: 1,
+        };
+        // An older process, lower or higher `slots =` and a different host reading.
+        for slots in [Some(4), Some(20), None] {
+            assert_eq!(state.current_budget(other, slots), stored);
+            assert_eq!(state.budget, Some(stored));
+        }
+    }
+
+    #[test]
+    fn current_budget_resolves_when_nothing_is_stored() {
+        for slots in [Some(12), None] {
+            let (mut current, mut resolved) = (State::default(), State::default());
+            assert_eq!(
+                current.current_budget(READING, slots),
+                resolved.resolve_budget(READING, slots)
+            );
+            assert_eq!(current.budget, resolved.budget);
+        }
     }
 
     #[test]
