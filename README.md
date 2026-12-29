@@ -10,7 +10,9 @@ No daemon. [Why, and what it trades](docs/why.md).
 ## Install
 
 ```sh
-npm i -g @mu-crew/muzzle            # the binary
+brew install martintrojer/tap/muzzle
+# or: npm i -g @mu-crew/muzzle
+# or: nix profile install github:mu-crew/muzzle
 muzzle init                         # hook entries for Claude Code, Codex, Muse Code, cursor-agent
 pi install npm:@mu-crew/muzzle      # the pi extension and skill
 ```
@@ -19,9 +21,10 @@ pi install npm:@mu-crew/muzzle      # the pi extension and skill
 only its own entries ([docs/harnesses/](docs/harnesses/README.md)); `muzzle
 doctor` checks the result.
 
-Prebuilt for Linux x64, Linux arm64 and macOS arm64. Or install via Nix
-(`nix profile add github:mu-crew/muzzle`; the flake also exposes
-`overlays.default`), or `cargo install muzzle-cli`.
+Prebuilt for Linux x64, Linux arm64 and macOS arm64. See
+[docs/INSTALL.md](docs/INSTALL.md) for Debian/Ubuntu APT, Fedora/EPEL Copr,
+Arch Linux Pacman, mise, Cargo (`cargo install muzzle-cli`), and release
+tarballs.
 
 ## Use
 

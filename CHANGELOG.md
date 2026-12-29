@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.4
+
+Added:
+
+- Multi-channel release packaging and automated publishing for Homebrew, Debian/Ubuntu APT, Arch Linux Pacman, and Fedora/EPEL Copr (plus release `.deb` packages and `docs/INSTALL.md`).
+
 ## 0.5.3
 
 Fixed:
