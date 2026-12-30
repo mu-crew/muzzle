@@ -399,7 +399,8 @@ fn seconds(flag: &str, v: Option<f64>) -> Result<Option<Duration>, String> {
 }
 
 pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
-    let config = match Config::load() {
+    let cwd = std::env::current_dir().ok();
+    let config = match Config::load_at(cwd.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("muzzle: {e}");
@@ -413,9 +414,9 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
     // anywhere (disabled here, or in a table that doesn't apply): a
     // pre-wrapped `--rule` is trusted for its class, as in v1.
     let rule = args.rule.as_deref().and_then(|n| {
-        let here = std::env::current_dir()
-            .ok()
-            .and_then(|cwd| config.resolve(&cwd).rule(n).map(|m| m.rule.clone()));
+        let here = cwd
+            .as_deref()
+            .and_then(|cwd| config.resolve(cwd).rule(n).map(|m| m.rule.clone()));
         here.or_else(|| config.rule_anywhere(n))
     });
     // rv_skill_unknown_rule: a renamed rule (rust-gate -> cargo-test) would
@@ -477,7 +478,6 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
     // kills the group (pi on Esc) kills the job too.
     // SAFETY: plain syscall.
     let leader = unsafe { libc::getpgrp() } == me as Pid;
-    let cwd = std::env::current_dir().ok();
     let claim = Claim {
         slots: args.slots.or(rule.map(|r| r.slots)).unwrap_or(1),
         class,

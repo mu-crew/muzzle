@@ -6,6 +6,10 @@ Fixed:
 
 - **Slow queue with many waiters:** a waiter's (and a keeper's) 250 ms poll rewrites and fsyncs `state.json` only when it changed something, or when a holder's `seen_ms` is 1 s old. Every poll used to write under the lock, so with 50 waiters each lock wait and each slot handoff took seconds. An orphaned claim's CPU is sampled at most once a second for the same reason; an idle release still takes a fresh sample first. An `orphan_ttl` or `orphan_idle_s` under 4 s shortens its 1 s window, and at 2 s or less every poll writes or samples as before. A run whose muzzle was killed can now be recorded up to 1.25 s short while others wait (was 250 ms).
 
+Changed:
+
+- `wrap`, `match`, `hook` and `run` no longer compile the `match` patterns of `[path]` tables that don't apply at their cwd; they only check the syntax, so a bad pattern anywhere still exits 2. A pattern over the `regex` size limit in such a table is now reported by `doctor` alone. The config hash is unchanged.
+
 ## 0.5.4
 
 Added:

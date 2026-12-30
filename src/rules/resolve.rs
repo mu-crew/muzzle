@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::config::{Config, Entry, Table};
+use super::config::{self, Config, Entry, Table};
 pub use super::heads::MatchProvenance;
 use super::heads::{Heads, Matcher, SCRIPT_HEAVY_HEAD, UNMATCHED_HEAVY_HEAD};
 use crate::cli::Class;
@@ -246,12 +246,11 @@ impl Config {
             }
         }
         // `tables` is sorted by canonical key, so the ones that apply come
-        // outermost first. `starts_with` compares whole components (P2:
-        // `crew` is not an ancestor of `crewmate`).
+        // outermost first.
         let chain = self
             .tables
             .iter()
-            .filter(|t| target.is_some_and(|p| p.starts_with(&t.canonical)));
+            .filter(|t| config::applies(&t.canonical, target));
         for t in chain {
             let mut fresh = Vec::new();
             for e in &t.entries {

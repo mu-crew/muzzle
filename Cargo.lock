@@ -432,6 +432,7 @@ dependencies = [
  "jiff",
  "libc",
  "regex",
+ "regex-syntax",
  "rustix",
  "serde",
  "serde_json",

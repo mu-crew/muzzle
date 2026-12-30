@@ -4,13 +4,13 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
 use serde::Deserialize;
 
 use super::keys::canonical_key;
-use super::{ConfigError, Entry};
+use super::{Compile, ConfigError, Entry};
 use crate::cli::Class;
 use crate::rules::heads::Matcher;
+use crate::rules::pattern::Pattern;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,6 +97,9 @@ enum RawClass {
     Normal,
 }
 
+/// Checks a `match`: by compiling it, or its syntax alone.
+type Check = fn(String) -> Result<Pattern, String>;
+
 /// One file, parsed and checked on its own.
 pub(super) struct Layer {
     pub(super) include: Option<Vec<String>>,
@@ -115,7 +118,7 @@ pub(super) struct Layer {
     pub(super) tables: Vec<(String, PathBuf, Vec<Entry>)>,
 }
 
-pub(super) fn parse_layer(text: &str, path: &Path) -> Result<Layer, ConfigError> {
+pub(super) fn parse_layer(text: &str, path: &Path, compile: Compile) -> Result<Layer, ConfigError> {
     let raw: RawFile = toml::from_str(text).map_err(|e| ConfigError::Parse {
         path: path.to_path_buf(),
         message: e.to_string().trim_end().to_string(),
@@ -161,7 +164,7 @@ pub(super) fn parse_layer(text: &str, path: &Path) -> Result<Layer, ConfigError>
     if raw.grace_max_slots == Some(0) {
         return Err(invalid("grace_max_slots must be at least 1".into()));
     }
-    let entries = |raw: Vec<RawRule>, scope: &str| -> Result<Vec<Entry>, ConfigError> {
+    let entries = |raw: Vec<RawRule>, scope: &str, check: Check| -> Result<Vec<_>, ConfigError> {
         // Unique within one table and within one file's global list (P3):
         // the same name elsewhere is the cascade.
         let mut names = HashSet::new();
@@ -195,7 +198,7 @@ pub(super) fn parse_layer(text: &str, path: &Path) -> Result<Layer, ConfigError>
                 let matcher = match (r.pattern, r.command) {
                     (Some(_), Some(_)) => return Err(bad("set command or match, not both")),
                     (Some(p), None) => Some(Matcher::Regex(
-                        Regex::new(&p).map_err(|e| bad(&format!("bad match: {e}")))?,
+                        check(p).map_err(|e| bad(&format!("bad match: {e}")))?,
                     )),
                     (None, Some(c)) => {
                         let list = match c {
@@ -238,7 +241,7 @@ pub(super) fn parse_layer(text: &str, path: &Path) -> Result<Layer, ConfigError>
             })
             .collect()
     };
-    let global = entries(raw.rule, "global")?;
+    let global = entries(raw.rule, "global", Pattern::compiled)?;
     let mut tables: Vec<(String, PathBuf, Vec<Entry>)> = Vec::new();
     for (key, t) in raw.path {
         let scope = format!("[path.{key:?}]");
@@ -254,7 +257,12 @@ pub(super) fn parse_layer(text: &str, path: &Path) -> Result<Layer, ConfigError>
                 canonical.display()
             )));
         }
-        let rules = entries(t.rule, &scope)?;
+        let check = if compile.includes(&canonical) {
+            Pattern::compiled
+        } else {
+            Pattern::syntax_checked
+        };
+        let rules = entries(t.rule, &scope, check)?;
         tables.push((key, canonical, rules));
     }
     Ok(Layer {

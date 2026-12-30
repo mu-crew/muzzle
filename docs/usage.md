@@ -36,7 +36,9 @@ slots = 2
   RAM / cores (D9).
 - An unknown key, a bad pattern, or a rule with both or neither of
   `command` and `match` exits 2 and names it, and the file it is
-  in.
+  in. One case is left to `muzzle doctor`: a valid `match` that compiles to
+  more than the `regex` crate's size limit, in a path table that doesn't
+  apply where the command runs.
 - `muzzle doctor` shows the config's rule count, path tables, includes and
   hash. Each run records the hash, so reports can split by config.
 
