@@ -363,7 +363,14 @@ fn read_lines_backwards(
         let len = offset.min(chunk.len() as u64) as usize;
         offset -= len as u64;
         reader.seek(SeekFrom::Start(offset))?;
-        reader.read_exact(&mut chunk[..len])?;
+        if let Err(err) = reader.read_exact(&mut chunk[..len]) {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                // Concurrent log rotation truncated the file mid-scan; keep
+                // whatever complete lines were already collected.
+                return Ok(());
+            }
+            return Err(err);
+        }
         let mut lines = chunk[..len].rsplit(|&b| b == b'\n');
         split_line.extend(lines.next().unwrap_or_default().iter().rev());
         if let Some(head) = lines.next_back() {
