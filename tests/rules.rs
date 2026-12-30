@@ -460,3 +460,123 @@ fn hook_failures_never_block_the_call() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(out.stdout.is_empty());
 }
+
+/// Valid syntax, but `regex` refuses to compile it (size limit): a command
+/// that accepts a config holding it did not compile it.
+const TOO_BIG: &str = r"(\w{1000}){1000}";
+
+/// `wrap`, `match`, `hook` and `run --rule` in `cwd`.
+fn hot_commands(home: &Path, cwd: &Path) -> [(&'static str, Output); 4] {
+    let dir = cwd.to_str().unwrap();
+    let payload = json!({
+        "tool_name": "Bash", "tool_input": {"command": "sweep x"}, "cwd": dir,
+    });
+    let run = Command::new(env!("CARGO_BIN_EXE_muzzle"))
+        .args(["run", "--rule", "sweep", "--", "true"])
+        .current_dir(cwd)
+        .env("XDG_CONFIG_HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        // Its own scope units on Linux: every private state starts at ticket 1.
+        .env(
+            "MUZZLE_UNIT_PREFIX",
+            format!("muzzle-rules{}", std::process::id()),
+        )
+        .env_remove("MUZZLE_HOLD")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    [
+        (
+            "wrap",
+            muzzle(
+                home,
+                &["wrap", "--json", "--cwd", dir, "--", "sweep x"],
+                None,
+            ),
+        ),
+        (
+            "match",
+            muzzle(
+                home,
+                &["match", "--json", "--cwd", dir, "--", "sweep x"],
+                None,
+            ),
+        ),
+        (
+            "hook",
+            muzzle(home, &["hook", "claude"], Some(&payload.to_string())),
+        ),
+        ("run", run),
+    ]
+}
+
+/// `doctor` with a private `HOME`, so no real harness config is read.
+fn doctor(home: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_muzzle"))
+        .args(["doctor", "--json"])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn unrelated_table_patterns_are_not_compiled_but_doctor_checks_them() {
+    let home = tempfile::tempdir().unwrap();
+    let (near, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let sweep = |name: &str, dir: &Path, pattern: &str| {
+        format!(
+            "[[path.\"{}\".rule]]\nname='{name}'\nmatch='{pattern}'\nslots=1\n",
+            dir.display()
+        )
+    };
+    write_config(
+        home.path(),
+        &(sweep("sweep", near.path(), "^sweep") + &sweep("big", far.path(), TOO_BIG)),
+    );
+    // Unrelated: every hot command works, and the table that applies matches.
+    for (name, out) in hot_commands(home.path(), near.path()) {
+        assert!(out.status.success(), "{name}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(name == "run" || stdout.contains("sweep"), "{name}: {out:?}");
+    }
+    // Where it applies, it is an error naming the rule.
+    for (name, out) in hot_commands(home.path(), far.path()) {
+        let code = if name == "hook" { 1 } else { 2 };
+        assert_eq!(out.status.code(), Some(code), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("\"big\": bad match"), "{name}: {out:?}");
+    }
+    // Doctor compiles every table, wherever it runs.
+    let out = doctor(home.path());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let e = v["config_error"].as_str().unwrap();
+    assert!(e.contains("\"big\": bad match"), "{e}");
+}
+
+/// docs/usage.md: a bad pattern exits 2 (the hook: 1), in any table.
+#[test]
+fn a_syntax_error_in_an_unrelated_table_still_fails_every_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[[path.\"/unrelated\".rule]]\nname='broken'\nmatch='('\n",
+    );
+    for (name, out) in hot_commands(home.path(), cwd.path()) {
+        let code = if name == "hook" { 1 } else { 2 };
+        assert_eq!(out.status.code(), Some(code), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("\"broken\": bad match"), "{name}: {out:?}");
+    }
+    let out = doctor(home.path());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("broken"));
+}

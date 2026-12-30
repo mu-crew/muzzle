@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::config::Config;
 use super::heads::{MatchProvenance, Matcher};
@@ -51,23 +51,24 @@ fn shell(harness: Harness, payload: &Value) -> Option<Shell> {
     }
 }
 
-/// The reply for one payload. `{}` means "no opinion": the harness runs
-/// the call as it is.
-pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
-    let skip = json!({});
-    let Some(shell) = shell(harness, payload) else {
-        return skip;
-    };
-    let Some(input) = payload
+/// The shell call a payload describes.
+struct Call<'a> {
+    shell: Shell,
+    input: &'a Map<String, Value>,
+    command: &'a str,
+    /// The directory the command runs in.
+    cwd: PathBuf,
+}
+
+/// The call in `payload`, or `None` when it isn't one `harness`'s shell
+/// tool makes.
+fn call(harness: Harness, payload: &Value) -> Option<Call<'_>> {
+    let shell = shell(harness, payload)?;
+    let input = payload
         .get("tool_input")
         .or_else(|| payload.get("toolInput"))
-        .and_then(Value::as_object)
-    else {
-        return skip;
-    };
-    let Some(command) = input.get("command").and_then(Value::as_str) else {
-        return skip;
-    };
+        .and_then(Value::as_object)?;
+    let command = input.get("command").and_then(Value::as_str)?;
     // Path rules follow the directory the command runs in: Muse's
     // `workdir` or Grok's `tool_input.cwd` when named, else the payload's `cwd`.
     let root = dir(payload.get("workspaceRoot")).or_else(|| dir(payload.get("cwd")));
@@ -82,6 +83,33 @@ pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
         Shell::Claude | Shell::Codex => None,
     }
     .unwrap_or(session);
+    Some(Call {
+        shell,
+        input,
+        command,
+        cwd,
+    })
+}
+
+/// Where [`reply`] resolves rules for `payload`: what the config is loaded
+/// for ([`Config::load_at`]). `None` when it matches nothing.
+pub fn cwd(harness: Harness, payload: &Value) -> Option<PathBuf> {
+    call(harness, payload).map(|c| c.cwd)
+}
+
+/// The reply for one payload. `{}` means "no opinion": the harness runs
+/// the call as it is.
+pub fn reply(harness: Harness, payload: &Value, config: &Config) -> Value {
+    let skip = json!({});
+    let Some(Call {
+        shell,
+        input,
+        command,
+        cwd,
+    }) = call(harness, payload)
+    else {
+        return skip;
+    };
     let eff = config.resolve(&cwd);
     let Some((wrapped, m)) = super::wrap_in(&eff, command, &cwd, timeout_s(shell, input)) else {
         return skip;
@@ -175,8 +203,9 @@ fn claude_may_allow(m: &super::resolve::Match<'_>, command: &str) -> bool {
         return false;
     };
     match &m.rule.matcher {
-        Matcher::Regex(re) => {
-            re.find(&command[at..])
+        Matcher::Regex(p) => {
+            p.regex()
+                .and_then(|re| re.find(&command[at..]))
                 .is_some_and(|found| found.start() == 0)
                 && super::heads::words_allowed(own)
         }

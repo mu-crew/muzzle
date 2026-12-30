@@ -42,7 +42,7 @@ dependency is pre-declared, so a unit edits only its own files.
 | `src/run/` | `muzzle run`: `queue.rs` (enqueue, poll), `spawn.rs` (groups, signals), `scope.rs` (systemd), `job.rs`, `keeper.rs` (D16), `report.rs` (run records, `--report`) |
 | `src/runlog.rs` | `runs.jsonl` append, rotation and monthly archives (P11) |
 | `src/repo.rs` | which repo a run belongs to (D27a) |
-| `src/rules/` | `config/` (load, merge, template, hash), `resolve.rs` (what applies at a cwd), `shell.rs`, `heads.rs` (command rules), `hook.rs`; `match`, `wrap` |
+| `src/rules/` | `config/` (load, merge, template, hash), `resolve.rs` (what applies at a cwd), `shell.rs`, `heads.rs` (command rules), `pattern.rs` (`match` regexes, compiled lazily), `hook.rs`; `match`, `wrap` |
 | `src/status.rs` | `status` |
 | `src/init/` | `init` (every-harness D13): `plan.rs` (pure), `json.rs` (order-keeping JSON), `mod.rs` (I/O, check for doctor) |
 | `src/doctor/` | `doctor`: `gather.rs` (I/O), `checks.rs` (pure), `render.rs` |

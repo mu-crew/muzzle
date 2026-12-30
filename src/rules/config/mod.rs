@@ -67,6 +67,30 @@ pub enum ConfigError {
     Invalid { path: PathBuf, message: String },
 }
 
+/// Which path tables' `match` patterns loading compiles. The global list's
+/// always are, and a pattern left out is still syntax-checked.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Compile<'a> {
+    All,
+    /// Those that apply at this target (P2); `None` is no table.
+    At(Option<&'a Path>),
+}
+
+impl Compile<'_> {
+    fn includes(self, canonical: &Path) -> bool {
+        match self {
+            Compile::All => true,
+            Compile::At(target) => applies(canonical, target),
+        }
+    }
+}
+
+/// P2: whether the table at `canonical` applies at `target`. `starts_with`
+/// compares whole components: `crew` is not an ancestor of `crewmate`.
+pub(super) fn applies(canonical: &Path, target: Option<&Path>) -> bool {
+    target.is_some_and(|t| t.starts_with(canonical))
+}
+
 /// One rule entry with only the fields it sets (P3), merged field by field
 /// when a later file names it again (P5).
 #[derive(Debug, Clone)]
@@ -184,9 +208,23 @@ impl Config {
         Self::load_from(&path())
     }
 
+    /// [`Config::load`] for a command that only matches in `cwd`, which is
+    /// what every `wrap`, `hook` and `run` does: the patterns of tables that
+    /// don't apply there are syntax-checked, not compiled
+    /// ([`super::pattern`]). Without a `cwd`, no table applies.
+    pub fn load_at(cwd: Option<&Path>) -> Result<Config, ConfigError> {
+        let target = cwd.map(super::resolve::target_of);
+        Self::load_with(&path(), Compile::At(target.as_deref()))
+    }
+
+    /// Every pattern compiled, so every bad one is an error.
     pub fn load_from(path: &Path) -> Result<Config, ConfigError> {
+        Self::load_with(path, Compile::All)
+    }
+
+    fn load_with(path: &Path, compile: Compile) -> Result<Config, ConfigError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text, path),
+            Ok(text) => Self::parse_with(&text, path, compile),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 match write_template(path) {
                     Ok(()) => {
@@ -197,7 +235,7 @@ impl Config {
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                     Err(e) => eprintln!("muzzle: could not write {}: {e}", path.display()),
                 }
-                Self::parse(TEMPLATE, path)
+                Self::parse_with(TEMPLATE, path, compile)
             }
             Err(source) => Err(ConfigError::Read {
                 path: path.to_path_buf(),
@@ -209,7 +247,15 @@ impl Config {
     /// Parse the root file's text, read its includes (relative to `path`'s
     /// directory), merge them in and validate the result (P5, B2).
     pub fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
-        let mut root = parse_layer(text, path)?;
+        Self::parse_with(text, path, Compile::All)
+    }
+
+    pub(super) fn parse_with(
+        text: &str,
+        path: &Path,
+        compile: Compile,
+    ) -> Result<Config, ConfigError> {
+        let mut root = parse_layer(text, path, compile)?;
         let mut cfg = Config {
             path: path.to_path_buf(),
             reserve: DEFAULT_RESERVE,
@@ -234,7 +280,7 @@ impl Config {
             let p = base.join(expand_tilde(&inc));
             let found = match std::fs::read_to_string(&p) {
                 Ok(text) => {
-                    let layer = parse_layer(&text, &p)?;
+                    let layer = parse_layer(&text, &p, compile)?;
                     if layer.include.is_some() {
                         return Err(ConfigError::Invalid {
                             path: p,
@@ -706,5 +752,124 @@ slots=2";
             ("b.toml", "[[rule]]\nname='new'\nmatch='n'"),
         ]);
         assert!(matches!(c, Err(ConfigError::Invalid { .. })), "{c:?}");
+    }
+
+    /// The names of the patterns loading at `target` compiled.
+    fn compiled(c: &Config) -> Vec<&str> {
+        c.patterns()
+            .filter(|(_, m)| matches!(m, Matcher::Regex(p) if p.is_compiled()))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    #[test]
+    fn only_patterns_that_apply_at_the_target_are_compiled() {
+        let (dir, _) = files(&[(
+            "m.toml",
+            "[[path.\"/c\".rule]]\nname='c-inc'\nmatch='c2'\n\
+             [[path.\"/other\".rule]]\nname='other-inc'\nmatch='o2'",
+        )]);
+        let root = dir.path().join("config.toml");
+        let text = "include = ['m.toml']\n[[rule]]\nname='g'\nmatch='g'\n\
+             [[path.\"/c\".rule]]\nname='c'\nmatch='c1'\n\
+             [[path.\"/c/m\".rule]]\nname='cm'\nmatch='cm'\n\
+             [[path.\"/crew\".rule]]\nname='crew'\nmatch='crew'\n\
+             [[path.\"/other\".rule]]\nname='g'\nmatch='og'";
+        let at = |t: Option<&str>| {
+            Config::parse_with(text, &root, Compile::At(t.map(Path::new))).unwrap()
+        };
+        for (target, want) in [
+            (None, &["g"][..]),
+            (Some("/elsewhere"), &["g"]),
+            (Some("/c"), &["g", "c", "c-inc"]),
+            (Some("/c/m/deep"), &["g", "c", "c-inc", "cm"]),
+            // By component: neither /c nor /crew is above it.
+            (Some("/crewmate"), &["g"]),
+            (Some("/other"), &["g", "g", "other-inc"]),
+        ] {
+            let c = at(target);
+            assert_eq!(compiled(&c), want, "{target:?}");
+            // Resolving and matching there compiles nothing more.
+            c.resolve_target(target.map(Path::new)).matches("zzz");
+            assert_eq!(compiled(&c), want, "{target:?} after matching");
+        }
+        let all = Config::parse(text, &root).unwrap();
+        assert_eq!(compiled(&all).len(), all.patterns().count());
+        // P7: the hash reads the pattern text, compiled or not.
+        assert_eq!(at(Some("/c")).hash(), all.hash());
+        assert_eq!(at(None).hash(), all.hash());
+    }
+
+    /// Loading for a target resolves there exactly as loading everything.
+    #[test]
+    fn loading_for_a_target_matches_like_a_full_load() {
+        let (dir, _) = files(&[(
+            "m.toml",
+            "[[path.\"/p\".rule]]\nname='inc'\nmatch='^inc'\nslots=6\n\
+             [[path.\"/p\".rule]]\nname='over'\nmatch='from-include'",
+        )]);
+        let root = dir.path().join("config.toml");
+        let text = "include = ['m.toml']\n\
+             [[rule]]\nname='a'\nmatch='^a'\nslots=2\n\
+             [[rule]]\nname='off'\nmatch='^off'\nenabled=false\n\
+             [[path.\"/p\".rule]]\nname='a'\nmatch='^b'\n\
+             [[path.\"/p\".rule]]\nname='off'\nenabled=true\nslots=5\n\
+             [[path.\"/p\".rule]]\nname='over'\nmatch='from-root'\nslots=4\n\
+             [[path.\"/p/q\".rule]]\nname='off'\nenabled=false\n\
+             [[path.\"/p/q\".rule]]\nname='a'\ncommand='make'\n\
+             [[path.\"/z\".rule]]\nname='a'\nmatch='^z'";
+        let all = Config::parse(text, &root).unwrap();
+        let mut hits = 0;
+        for target in ["/", "/p", "/p/q", "/z/y"].map(Path::new) {
+            let c = Config::parse_with(text, &root, Compile::At(Some(target))).unwrap();
+            let (lazy, full) = (
+                c.resolve_target(Some(target)),
+                all.resolve_target(Some(target)),
+            );
+            for cmd in [
+                "a",
+                "b",
+                "z",
+                "off",
+                "inc",
+                "from-root",
+                "from-include",
+                "make",
+            ] {
+                let show = |e: &super::super::resolve::Effective| {
+                    e.matches(cmd).map(|m| {
+                        let r = m.rule;
+                        (
+                            r.name.clone(),
+                            r.slots,
+                            m.source.clone(),
+                            m.slots_from.clone(),
+                        )
+                    })
+                };
+                assert_eq!(show(&lazy), show(&full), "{cmd} at {target:?}");
+                hits += usize::from(show(&lazy).is_some());
+            }
+        }
+        // `/`: a. /p: b, off, inc, from-include. /p/q: make, inc,
+        // from-include. /z/y: z.
+        assert_eq!(hits, 9);
+    }
+
+    #[test]
+    fn a_bad_pattern_in_an_unrelated_table_is_the_same_error() {
+        for text in [
+            "[[path.\"/x\".rule]]\nname='a'\nmatch='('",
+            // Even when a later file replaces it.
+            "include = ['m.toml']\n[[path.\"/x\".rule]]\nname='a'\nmatch='('",
+        ] {
+            let (dir, _) = files(&[("m.toml", "[[path.\"/x\".rule]]\nname='a'\nmatch='ok'")]);
+            let root = dir.path().join("config.toml");
+            let full = Config::parse(text, &root).unwrap_err().to_string();
+            let at = Compile::At(Some(Path::new("/y")));
+            let lazy = Config::parse_with(text, &root, at).unwrap_err().to_string();
+            assert_eq!(lazy, full);
+            assert!(full.contains("bad match") && full.contains("[path.\"/x\"]"));
+        }
     }
 }

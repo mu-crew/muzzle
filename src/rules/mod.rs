@@ -4,6 +4,7 @@
 pub mod config;
 pub mod heads;
 pub mod hook;
+pub mod pattern;
 pub mod resolve;
 pub mod shell;
 
@@ -179,10 +180,10 @@ fn cwd_or_current(cwd: &Option<PathBuf>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Load the config, or report it and return the exit code: 2 for a bad
-/// config (spec §Exit codes), 125 when it can't be read.
-fn load() -> Result<Config, ExitCode> {
-    Config::load().map_err(|e| {
+/// Load the config to match in `cwd`, or report it and return the exit
+/// code: 2 for a bad config (spec §Exit codes), 125 when it can't be read.
+fn load(cwd: &Path) -> Result<Config, ExitCode> {
+    Config::load_at(Some(cwd)).map_err(|e| {
         eprintln!("muzzle: {e}");
         match e {
             config::ConfigError::Read { .. } => ExitCode::from(exit::INTERNAL),
@@ -229,11 +230,12 @@ pub fn match_json(config: &Config, command: &str, cwd: &Path) -> Value {
 }
 
 pub fn match_main(args: &MatchArgs) -> anyhow::Result<ExitCode> {
-    let config = match load() {
+    let cwd = cwd_or_current(&args.cwd);
+    let config = match load(&cwd) {
         Ok(c) => c,
         Err(code) => return Ok(code),
     };
-    let v = match_json(&config, &args.command, &cwd_or_current(&args.cwd));
+    let v = match_json(&config, &args.command, &cwd);
     if args.json {
         println!("{v}");
     } else if v["slots"].is_null() {
@@ -257,11 +259,11 @@ pub fn match_main(args: &MatchArgs) -> anyhow::Result<ExitCode> {
 }
 
 pub fn wrap_main(args: &WrapArgs) -> anyhow::Result<ExitCode> {
-    let config = match load() {
+    let cwd = cwd_or_current(&args.cwd);
+    let config = match load(&cwd) {
         Ok(c) => c,
         Err(code) => return Ok(code),
     };
-    let cwd = cwd_or_current(&args.cwd);
     let v = match wrap(&config, &args.command, &cwd, args.timeout) {
         Some(w) => json!({ "command": w.command, "rule": w.rule, "slots": w.slots }),
         // H4.4: only with the flag; without it the reply is as it was.
@@ -306,7 +308,9 @@ pub fn hook_main(args: &HookArgs) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(HOOK_FAILED));
         }
     };
-    let config = match Config::load() {
+    // A payload hook has no opinion on still reports a bad config.
+    let cwd = hook::cwd(args.harness, &payload);
+    let config = match Config::load_at(cwd.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("muzzle hook: {e}");

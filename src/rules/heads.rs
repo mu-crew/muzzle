@@ -13,8 +13,7 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use regex::Regex;
-
+use super::pattern::Pattern;
 use super::shell::{
     self, BODY_CAP, Cmd, SHELLS, base, is_assignment, shell_args, shell_script, strip_prefix,
 };
@@ -41,7 +40,7 @@ pub const UNMATCHED_HEAVY_HEAD: &str = "\u{1}unmatched-heavy";
 #[derive(Debug, Clone)]
 pub enum Matcher {
     Command(Vec<Vec<String>>),
-    Regex(Regex),
+    Regex(Pattern),
 }
 
 impl Matcher {
@@ -58,7 +57,10 @@ impl Matcher {
     /// head spelt out by the command matches, else `Inspected`.
     pub fn provenance(&self, heads: &Heads) -> Option<MatchProvenance> {
         match self {
-            Matcher::Regex(re) => re.is_match(heads.text).then_some(MatchProvenance::Direct),
+            Matcher::Regex(p) => p
+                .regex()?
+                .is_match(heads.text)
+                .then_some(MatchProvenance::Direct),
             Matcher::Command(pats) => {
                 let a = heads.get();
                 let mut inspected = false;
