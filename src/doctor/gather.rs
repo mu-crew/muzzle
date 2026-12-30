@@ -1,6 +1,7 @@
 //! Gathering [`Facts`] from the host: the config, the state dir,
 //! `runs.jsonl` and each harness's hook or extension.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -8,7 +9,7 @@ use serde_json::Value;
 use super::{Facts, Harnesses, RunsLog, read_config};
 use crate::rules::config::{Config, canonical_prefix};
 use crate::runlog;
-use crate::state::Store;
+use crate::state::{EnforcedReason, Store};
 
 /// The recent run lines: the newest archive plus `runs.jsonl`, so a
 /// rotation on the 1st doesn't blank the runs line or the D16a container
@@ -20,37 +21,54 @@ fn recent_runs(dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// The live file's size, and the count and age range of `recent` (see
-/// [`recent_runs`]); `None` when there are no runs and no live file.
-fn runs_log(dir: &Path, recent: &str) -> Option<RunsLog> {
+/// The live file's size, the age range of recent runs (P11), and rules
+/// that entered a container (D16a).
+fn summarize_runs(dir: &Path, recent: &str) -> (Option<RunsLog>, Vec<String>) {
     let bytes = std::fs::metadata(dir.join(runlog::LIVE)).map(|m| m.len());
     if bytes.is_err() && recent.is_empty() {
-        return None;
+        return (None, Vec::new());
     }
     #[derive(serde::Deserialize)]
-    struct End {
-        end: String,
+    struct End<'a> {
+        #[serde(borrow)]
+        end: Cow<'a, str>,
     }
-    let ends: Vec<String> = recent
-        .lines()
-        .filter_map(|l| serde_json::from_str::<End>(l).ok().map(|e| e.end))
-        .collect();
-    Some(RunsLog {
+    let (mut oldest, mut newest): (Option<Cow<'_, str>>, Option<Cow<'_, str>>) = (None, None);
+    let mut lines = 0;
+    let mut containers = Vec::new();
+    for line in recent.lines() {
+        // The age range has always accepted any JSON record with a string
+        // end, including older schemas. Keep comparing the original text.
+        if let Ok(End { end }) = serde_json::from_str::<End<'_>>(line) {
+            lines += 1;
+            if oldest.as_deref().is_none_or(|t| end.as_ref() < t) {
+                oldest = Some(end.clone());
+            }
+            if newest.as_deref().is_none_or(|t| end.as_ref() > t) {
+                newest = Some(end);
+            }
+        }
+        // Only potential container records need full report validation.
+        // Escapes can spell "container" without using that literal text.
+        if (line.contains("\"container\"") || line.contains('\\'))
+            && let Some(run) = crate::report::parse_line(line, None)
+            && run.rec.enforced_reason == Some(EnforcedReason::Container)
+            && let Some(rule) = run.rec.rule
+        {
+            containers.push((run.end, rule));
+        }
+    }
+    containers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let log = RunsLog {
         bytes: bytes.unwrap_or(0),
-        // Runs, not lines: a torn or unparseable line is no run.
-        lines: ends.len(),
-        oldest: ends.iter().min().cloned(),
-        newest: ends.iter().max().cloned(),
-    })
-}
-
-/// Rules with a run line marked `enforced_reason: "container"`.
-fn container_runs(text: &str) -> Vec<String> {
-    let (runs, _) = crate::report::parse(text);
-    runs.into_iter()
-        .filter(|r| r.rec.enforced_reason.is_some())
-        .filter_map(|r| r.rec.rule)
-        .collect()
+        lines,
+        oldest: oldest.map(Cow::into_owned),
+        newest: newest.map(Cow::into_owned),
+    };
+    (
+        Some(log),
+        containers.into_iter().map(|(_, rule)| rule).collect(),
+    )
 }
 
 /// A file can be created in `dir`. The probe file is removed again.
@@ -249,7 +267,7 @@ pub(super) fn gather() -> Facts {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     // `config::path`'s own home, so the two differ only by XDG_CONFIG_HOME.
     let cleared_env_config = cleared_env_config(&config_path, &crate::rules::config::home());
-    let recent = recent_runs(&state_dir);
+    let (runs, container_runs) = summarize_runs(&state_dir, &recent_runs(&state_dir));
     Facts {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -260,9 +278,9 @@ pub(super) fn gather() -> Facts {
         config: config.map_err(|e| e.to_string()),
         cleared_env_config,
         stored,
-        runs: runs_log(&state_dir, &recent),
+        runs,
         runlog: runlog::stats(&state_dir).ok(),
-        container_runs: container_runs(&recent),
+        container_runs,
         state_dir,
         state_writable,
         state_readable,
@@ -287,20 +305,58 @@ mod tests {
             )
         };
         let text = line("box", ",\"enforced_reason\":\"container\"") + &line("host", "");
-        assert_eq!(container_runs(&text), ["box"]);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(summarize_runs(dir.path(), &text).1, ["box"]);
+    }
+
+    #[test]
+    fn age_range_and_container_rules_use_their_original_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |rule: &str, end: &str, version: u32| {
+            format!(
+                "{{\"v\":{version},\"end\":\"{end}\",\"rule\":\"{rule}\",\"slots\":1,\
+                 \"class\":\"normal\",\"cwd\":\"/\",\"waited_s\":0,\"ran_s\":1,\"exit\":0,\
+                 \"enforced\":false,\"nested\":false,\"kept\":false,\
+                 \"enforced_reason\":\"container\"}}\n"
+            )
+        };
+        let text = [
+            line("late", "2026-11-03T00:00:00Z", 1),
+            line("early", "2026-11-01T00:00:00Z", 1).replace("container", "cont\\u0061iner"),
+            line("early-copy", "2026-11-01T00:00:00Z", 1),
+            line("new-schema", "2026-11-02T00:00:00Z", 2),
+            line("bad-timestamp", "no-timestamp", 1),
+            line("bad-slots", "2026-11-02T00:00:00Z", 1).replace("\"slots\":1", "\"slots\":null"),
+            line("bad-end", "2026-11-02T00:00:00Z", 1)
+                .replace("\"end\":", "\"end\":\"dup\",\"end\":"),
+            "{\"end\":\"2026-10-31T00:00:00Z\"}\n".into(),
+            "{\"enforced_reason\":\"container\"\n".into(),
+        ]
+        .concat();
+        std::fs::write(dir.path().join(runlog::LIVE), &text).unwrap();
+
+        let (log, containers) = summarize_runs(dir.path(), &text);
+        let log = log.unwrap();
+        assert_eq!(log.bytes, text.len() as u64);
+        assert_eq!(log.lines, 7);
+        assert_eq!(log.oldest.as_deref(), Some("2026-10-31T00:00:00Z"));
+        assert_eq!(log.newest.as_deref(), Some("no-timestamp"));
+        assert_eq!(containers, ["early", "early-copy", "late"]);
     }
 
     #[test]
     fn runs_log_reads_size_and_range() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("runs.jsonl");
-        assert_eq!(runs_log(dir.path(), &recent_runs(dir.path())), None);
+        assert_eq!(summarize_runs(dir.path(), &recent_runs(dir.path())).0, None);
         std::fs::write(
             &p,
             "{\"end\":\"2026-10-05T00:00:00Z\"}\n{\"end\":\"2026-10-01T00:00:00Z\"}\nbad\n",
         )
         .unwrap();
-        let l = runs_log(dir.path(), &recent_runs(dir.path())).unwrap();
+        let l = summarize_runs(dir.path(), &recent_runs(dir.path()))
+            .0
+            .unwrap();
         assert_eq!((l.lines, l.bytes), (2, 66), "`bad` is not a run");
         assert_eq!(l.oldest.as_deref(), Some("2026-10-01T00:00:00Z"));
         assert_eq!(l.newest.as_deref(), Some("2026-10-05T00:00:00Z"));

@@ -16,12 +16,13 @@ mod render;
 mod rows;
 
 pub use machine::{Machine, machine};
+pub(crate) use period::parse_line;
 pub use period::{P5090, Period, Run, parse, parse_point, parse_range, percentile};
 pub use render::render;
 pub use rows::{Delta, NOT_MEASURED_CONTAINER, Row, Suggest, Tag, deltas, row, rows};
 
 // Shared between the submodules (and `by_repo`), not public.
-use period::{fmt_ts, p5090};
+use period::{fmt_ts, p5090, parse_since};
 use render::{hint_text, label, machine_json, machine_text, pair, period, row_json, suggest_text};
 use rows::{gb, group};
 
@@ -160,7 +161,14 @@ pub fn main(args: &ReportArgs) -> anyhow::Result<ExitCode> {
     let store = crate::state::Store::open_default()?;
     let now_ms = crate::status::now_ms();
     let now = now_ms as f64 / 1000.0;
-    let (runs, skipped) = parse(&crate::runlog::read(store.dir(), read_span(args, now))?);
+    let span = read_span(args, now);
+    let text = crate::runlog::read(store.dir(), span)?;
+    // Only a lower bound is safe: a run ending after the upper bound can
+    // still contribute wait or hold time inside the period.
+    let since = span
+        .map(|(since, _)| since)
+        .filter(|since| since.is_finite() && args.compare.is_none());
+    let (runs, skipped) = parse_since(&text, since);
     if skipped > 0 {
         eprintln!("muzzle: report: skipped {skipped} unreadable runs.jsonl lines");
     }

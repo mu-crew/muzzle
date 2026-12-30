@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -223,11 +223,14 @@ fn archives(dir: &Path) -> anyhow::Result<Vec<(String, u32, PathBuf)>> {
 pub fn read(dir: &Path, period: Option<(f64, f64)>) -> anyhow::Result<String> {
     let live_path = dir.join(LIVE);
     let live = match fs::read(&live_path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(bytes) => into_log_text(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", live_path.display())),
     };
     let list = archives(dir)?;
+    if list.is_empty() {
+        return load(&[], live);
+    }
     // The month each archive's lines can reach: that of the next file's
     // first line. Unknown (an empty live file) means unbounded.
     let live_month = first_month(live.as_bytes())?;
@@ -257,7 +260,7 @@ pub fn read(dir: &Path, period: Option<(f64, f64)>) -> anyhow::Result<String> {
 /// (rv020r_doctor_live_only) without reading the whole history.
 pub fn recent(dir: &Path) -> anyhow::Result<String> {
     let live = match fs::read(dir.join(LIVE)) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(bytes) => into_log_text(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
@@ -295,27 +298,45 @@ pub fn typical(dir: &Path, keys: &HashSet<RuleKey>) -> anyhow::Result<Typical> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Typical::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let mut runs: HashMap<RuleKey, Vec<f64>> = HashMap::new();
-    for line in BufReader::new(file).split(b'\n') {
-        let line = line.with_context(|| format!("reading {}", path.display()))?;
-        let Ok(r) = serde_json::from_slice::<RunRecord>(&line) else {
-            continue;
+    typical_from_reader(file, keys).with_context(|| format!("reading {}", path.display()))
+}
+
+fn typical_from_reader(reader: impl Read + Seek, keys: &HashSet<RuleKey>) -> io::Result<Typical> {
+    let mut runs: HashMap<RuleKey, Vec<f64>> =
+        keys.iter().map(|key| (key.clone(), Vec::new())).collect();
+    let rules: HashSet<String> = keys.iter().map(|(_, rule)| format!("\"{rule}\"")).collect();
+    let mut remaining = runs.len();
+    read_lines_backwards(reader, |line| {
+        // Escaped keys and values can spell an otherwise absent rule. Let
+        // serde decide on escaped lines or lines that aren't valid UTF-8.
+        if std::str::from_utf8(line)
+            .is_ok_and(|text| !text.contains('\\') && !rules.iter().any(|rule| text.contains(rule)))
+        {
+            return true;
+        }
+        let Ok(r) = serde_json::from_slice::<RunRecord>(line) else {
+            return true;
         };
         if r.exit != Some(0) || r.killed.is_some() {
-            continue;
+            return true;
         }
         let (Some(repo), Some(rule)) = (r.repo, r.rule) else {
-            continue;
+            return true;
         };
-        let key = (repo, rule);
-        if keys.contains(&key) {
-            runs.entry(key).or_default().push(r.ran_s);
+        if let Some(times) = runs
+            .get_mut(&(repo, rule))
+            .filter(|t| t.len() < TYPICAL_WINDOW)
+        {
+            times.push(r.ran_s);
+            if times.len() == TYPICAL_WINDOW {
+                remaining -= 1;
+            }
         }
-    }
+        remaining > 0
+    })?;
     Ok(runs
         .into_iter()
-        .filter_map(|(key, mut all)| {
-            let mut last = all.split_off(all.len().saturating_sub(TYPICAL_WINDOW));
+        .filter_map(|(key, mut last)| {
             if last.len() < TYPICAL_MIN_RUNS {
                 return None;
             }
@@ -328,18 +349,66 @@ pub fn typical(dir: &Path, keys: &HashSet<RuleKey>) -> anyhow::Result<Typical> {
         .collect())
 }
 
+/// Visits complete lines from the end of a file until the visitor returns false.
+fn read_lines_backwards(
+    mut reader: impl Read + Seek,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
+    let mut offset = reader.seek(SeekFrom::End(0))?;
+    let mut chunk = [0; 32 * 1024];
+    // Keep a split line backwards so long lines can span several chunks
+    // without repeatedly shifting or decoding their bytes.
+    let mut split_line = Vec::new();
+    while offset > 0 {
+        let len = offset.min(chunk.len() as u64) as usize;
+        offset -= len as u64;
+        reader.seek(SeekFrom::Start(offset))?;
+        reader.read_exact(&mut chunk[..len])?;
+        let mut lines = chunk[..len].rsplit(|&b| b == b'\n');
+        split_line.extend(lines.next().unwrap_or_default().iter().rev());
+        if let Some(head) = lines.next_back() {
+            split_line.reverse();
+            if !visit(&split_line) || !lines.all(&mut visit) {
+                return Ok(());
+            }
+            split_line.clear();
+            split_line.extend(head.iter().rev());
+        }
+    }
+    if !split_line.is_empty() {
+        split_line.reverse();
+        visit(&split_line);
+    }
+    Ok(())
+}
+
 /// Gunzips `archives`, then appends `live`, as one deduped text.
-fn load(archives: &[&Path], live: String) -> anyhow::Result<String> {
+fn load(archives: &[&Path], mut live: String) -> anyhow::Result<String> {
+    if archives.is_empty() {
+        // Match dedupe_across's line endings while reusing the common
+        // single-file input as-is.
+        if live.contains("\r\n") {
+            live = live.replace("\r\n", "\n");
+        }
+        if !live.is_empty() && !live.ends_with('\n') {
+            live.push('\n');
+        }
+        return Ok(live);
+    }
     let mut texts = Vec::new();
     for path in archives {
         let mut bytes = Vec::new();
         File::open(path)
             .and_then(|f| MultiGzDecoder::new(f).read_to_end(&mut bytes))
             .with_context(|| format!("reading {}", path.display()))?;
-        texts.push(String::from_utf8_lossy(&bytes).into_owned());
+        texts.push(into_log_text(bytes));
     }
     texts.push(live);
     Ok(dedupe_across(&texts))
+}
+
+fn into_log_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// The lines of `texts` in order, minus any line that appeared in an
@@ -347,13 +416,14 @@ fn load(archives: &[&Path], live: String) -> anyhow::Result<String> {
 fn dedupe_across(texts: &[String]) -> String {
     let mut earlier: HashSet<&str> = HashSet::new();
     let mut out = String::new();
-    for t in texts {
-        let mine: Vec<&str> = t.lines().filter(|l| !earlier.contains(l)).collect();
-        for l in &mine {
-            out.push_str(l);
+    for (i, text) in texts.iter().enumerate() {
+        for line in text.lines().filter(|l| !earlier.contains(l)) {
+            out.push_str(line);
             out.push('\n');
         }
-        earlier.extend(t.lines());
+        if i + 1 < texts.len() {
+            earlier.extend(text.lines());
+        }
     }
     out
 }
@@ -684,6 +754,135 @@ mod tests {
         // Only asked-for keys are kept.
         let only_b = [key("/b", "gate")].into();
         assert_eq!(typical(dir.path(), &only_b).unwrap().len(), 1);
+    }
+
+    fn forward_typical(text: &[u8], keys: &HashSet<RuleKey>) -> Typical {
+        let mut times: HashMap<RuleKey, Vec<f64>> = HashMap::new();
+        for line in text.split(|&b| b == b'\n') {
+            if let Ok(r) = serde_json::from_slice::<RunRecord>(line)
+                && r.exit == Some(0)
+                && r.killed.is_none()
+                && let (Some(repo), Some(rule)) = (r.repo, r.rule)
+            {
+                let key = (repo, rule);
+                if keys.contains(&key) {
+                    times.entry(key).or_default().push(r.ran_s);
+                }
+            }
+        }
+        times
+            .into_iter()
+            .filter(|(_, times)| times.len() >= 10)
+            .map(|(key, times)| {
+                let last = &times[times.len().saturating_sub(50)..];
+                let p90 = crate::report::percentile(last, 90.0).unwrap();
+                (key, p90.ceil() as u64)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typical_matches_forward_scan_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIVE);
+        let keys = [
+            key("/α", "gäte"),
+            key("/β", "gäte"),
+            key("/γ", "other"),
+            key("/α", "missing"),
+        ]
+        .into();
+        let escaped = run_line("/α", "gäte", 100.5, 0, None)
+            .replace("\"rule\"", "\"r\\u0075le\"")
+            .replace('ä', "\\u00e4");
+        let long_repo = "/🌍".repeat(16_385);
+        let long_line = run_line(&long_repo, "gäte", 5.0, 0, None);
+        let mut text = run_line("/α", "gäte", 999.0, 0, None).repeat(60);
+        for i in 1..=59 {
+            text += &run_line("/α", "gäte", f64::from(i), 0, None).replace('\n', "\r\n");
+            if i < 16 {
+                text += &run_line("/β", "gäte", -1.5, 0, None);
+            }
+            if i < 10 {
+                text += &run_line("/γ", "other", 3.0, 0, None);
+            }
+            text += &run_line("/α", "gäte", 999.0, 1, None);
+        }
+        text += &long_line;
+        text += &escaped;
+        let mut large = text.into_bytes();
+        let clean_len = large.len();
+
+        large.extend_from_slice(b"\xff\n\r\n{\"v\":1,\"rule\":\"unfinished");
+        let long_keys = [key(&long_repo, "gäte")].into();
+
+        for bytes in [
+            &[][..],
+            b"\n\r\n",
+            escaped.as_bytes(),
+            &large,
+            &large[..clean_len],
+        ] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                typical(dir.path(), &keys).unwrap(),
+                forward_typical(bytes, &keys)
+            );
+        }
+        let without_final_newline = long_line.repeat(10).trim_end().as_bytes().to_vec();
+        fs::write(&path, &without_final_newline).unwrap();
+        assert_eq!(
+            typical(dir.path(), &long_keys).unwrap(),
+            forward_typical(&without_final_newline, &long_keys)
+        );
+    }
+
+    #[test]
+    fn typical_stops_reading_once_each_held_key_has_fifty_clean_runs() {
+        struct CountReads<R> {
+            inner: R,
+            bytes: usize,
+        }
+
+        impl<R: Read> Read for CountReads<R> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(out)?;
+                self.bytes += n;
+                Ok(n)
+            }
+        }
+
+        impl<R: Seek> Seek for CountReads<R> {
+            fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut text = run_line("/a", "gate", 999.0, 0, None).repeat(15_000);
+        text += &run_line("/b", "gate", 4.0, 0, None).repeat(50);
+        text += &run_line("/a", "gate", 2.0, 0, None).repeat(50);
+        text += &run_line("/b", "gate", 800.0, 1, None);
+        let keys = [key("/a", "gate"), key("/b", "gate")].into();
+        let mut reader = CountReads {
+            inner: io::Cursor::new(text.as_bytes()),
+            bytes: 0,
+        };
+        assert_eq!(
+            typical_from_reader(&mut reader, &keys).unwrap(),
+            [(key("/a", "gate"), 2), (key("/b", "gate"), 4)].into()
+        );
+        assert!(reader.bytes < text.len() / 2, "read {} bytes", reader.bytes);
+    }
+
+    #[test]
+    fn live_only_reads_normalize_lines_like_archived_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [&[][..], b"x\n\nx\n", b"x\r\n\r\nx\r", b"\xff\n"] {
+            fs::write(dir.path().join(LIVE), bytes).unwrap();
+            let want = dedupe_across(&[String::from_utf8_lossy(bytes).into_owned()]);
+            assert_eq!(read(dir.path(), None).unwrap(), want);
+            assert_eq!(recent(dir.path()).unwrap(), want);
+        }
     }
 
     #[test]
