@@ -50,20 +50,45 @@ impl Run {
 /// Parses `runs.jsonl` text. Lines that don't parse or have a newer schema
 /// are skipped and counted, so one torn line doesn't hide a month of runs.
 pub fn parse(text: &str) -> (Vec<Run>, usize) {
+    parse_since(text, None)
+}
+
+pub(super) fn parse_since(text: &str, since: Option<f64>) -> (Vec<Run>, usize) {
     let mut runs = Vec::new();
     let mut skipped = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let parsed = serde_json::from_str::<RunRecord>(line)
-            .ok()
-            .filter(|r| r.v == 1)
-            .and_then(|rec| Some((parse_ts(&rec.end)?, rec)));
-        match parsed {
-            Some((end, rec)) => runs.push(Run { rec, end }),
+        // Only the writer's field order gets the fast path. Leave escaped
+        // end strings to the JSON parser so both paths read the same value.
+        let end = since.and_then(|_| {
+            let (end, _) = line.strip_prefix("{\"v\":1,\"end\":\"")?.split_once('"')?;
+            (!end.contains('\\')).then(|| parse_ts(end)).flatten()
+        });
+        // Borrowing the strings still validates the whole record and keeps
+        // the unreadable-line count. A hand-edited negative duration can
+        // put the end of a wait inside the period (D41).
+        if let Some((end, since)) = end.zip(since)
+            && end < since
+            && let Ok(rec) = serde_json::from_str::<RunRecord<&str>>(line)
+            && end - rec.ran_s <= since
+        {
+            continue;
+        }
+        match parse_line(line, end) {
+            Some(run) => runs.push(run),
             None => skipped += 1,
         }
     }
     runs.sort_by(|a, b| a.end.total_cmp(&b.end));
     (runs, skipped)
+}
+
+pub(crate) fn parse_line(line: &str, end: Option<f64>) -> Option<Run> {
+    let rec = serde_json::from_str::<RunRecord>(line).ok()?;
+    if rec.v != 1 {
+        return None;
+    }
+    let end = end.or_else(|| parse_ts(&rec.end))?;
+    Some(Run { rec, end })
 }
 
 pub(super) fn parse_ts(s: &str) -> Option<f64> {
@@ -218,6 +243,71 @@ mod tests {
         let (runs, skipped) = parse(&text);
         assert_eq!((runs.len(), skipped), (2, 2));
         assert_eq!(runs[0].end, T0);
+    }
+
+    #[test]
+    fn since_prefilter_preserves_report_and_unreadable_line_count() {
+        use super::super::tests::{HOST, args};
+
+        let boundary = "2026-11-03T10:12:44Z";
+        let since = parse_ts(boundary).unwrap();
+        let line = |end: &str, ran_s| {
+            let mut r = run(since, ran_s).rec;
+            r.end = end.into();
+            r.waited_s = 5.0;
+            serde_json::to_string(&r).unwrap()
+        };
+        let old = line("2026-11-03T10:12:43Z", 1.0);
+        let fractional_old = line("2026-11-03T10:12:43.9999Z", 1.0);
+        let crossed_by_wait = line("2026-11-03T10:12:43Z", -2.0);
+        let at_boundary = line(boundary, 1.0);
+        let duplicate = old.replacen("\"rule\":", &format!("\"end\":\"{boundary}\",\"rule\":"), 1);
+        let missing = old.replace("\"end\":\"2026-11-03T10:12:43Z\",", "");
+        let invalid_type = old.replace("\"slots\":2", "\"slots\":\"two\"");
+        let truncated = old.trim_end_matches('}');
+        let reordered = serde_json::from_str::<serde_json::Value>(&at_boundary)
+            .unwrap()
+            .to_string();
+        let escaped = at_boundary.replace("\"end\"", "\"e\\u006ed\"");
+        let text = [
+            &old,
+            &fractional_old,
+            &crossed_by_wait,
+            &at_boundary,
+            &line("2026-11-03T10:12:45Z", 1.0),
+            &line("2026-11-03T11:12:44+01:00", 1.0),
+            &line("2026-11-03T10:12:44.0009Z", 1.0),
+            &line("2026-02-30T10:12:43Z", 1.0),
+            &old.replacen("\"v\":1", "\"v\":2", 1),
+            &invalid_type,
+            &missing,
+            &duplicate,
+            truncated,
+            &reordered,
+            &escaped,
+            "  \r",
+        ]
+        .join("\n");
+        let (full, full_skipped) = parse(&text);
+        let (filtered, filtered_skipped) = parse_since(&text, Some(since));
+        assert_eq!(full_skipped, 6);
+        assert_eq!(filtered_skipped, full_skipped);
+        assert_eq!(filtered.len(), full.len() - 2);
+        assert_eq!(filtered.iter().filter(|r| r.end == since).count(), 5);
+        let mut report_args = args(true);
+        report_args.since = Some(boundary.into());
+        assert_eq!(
+            crate::report::render(&filtered, &report_args, since, HOST).unwrap(),
+            crate::report::render(&full, &report_args, since, HOST).unwrap()
+        );
+
+        let (full, _) = parse(&old);
+        let (filtered, _) = parse_since(&old, Some(since));
+        assert!(filtered.is_empty());
+        assert_eq!(
+            crate::report::render(&filtered, &report_args, since, HOST).unwrap(),
+            crate::report::render(&full, &report_args, since, HOST).unwrap()
+        );
     }
 
     #[test]

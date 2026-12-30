@@ -555,6 +555,47 @@ test("a queued call's status reaches pi's terminal under its own id, and is clea
   }
 });
 
+test("tool results clear their own status and leave other calls to the poller", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const originalTerm = process.env.TERM_PROGRAM;
+  process.env.TERM_PROGRAM = "rex";
+  const terminal: string[] = [];
+  const { emit } = load(undefined, {}, { mode: "tui", terminal });
+  try {
+    const watch = async (id: string) => {
+      const input = { command: "fake-gate" };
+      await emit("tool_call", call(id, input));
+      const file = / --status '([^']+)' /.exec(input.command)?.[1];
+      assert.ok(file);
+      return { input, file };
+    };
+    const working = "\x1b]7501;state=working:id=muzzle:app=muzzle:msg=eA==\x1b\\";
+    const first = await watch("first");
+    const last = await watch("last");
+    writeFileSync(first.file, working);
+    t.mock.timers.tick(250);
+    assert.match(terminal.at(-1) ?? "", /state=working:id=muzzle\/0:/);
+
+    writeFileSync(last.file, working);
+    await emit("tool_result", result("first", first.input, ""));
+    assert.equal(existsSync(first.file), false);
+    assert.equal(existsSync(last.file), true);
+    assert.deepEqual(terminal.slice(1), ["\x1b]7501;state=clear:id=muzzle/0\x1b\\"]);
+
+    t.mock.timers.tick(250);
+    assert.match(terminal.at(-1) ?? "", /state=working:id=muzzle\/1:/);
+    await emit("tool_result", result("last", last.input, ""));
+    assert.equal(existsSync(last.file), false);
+    assert.equal(terminal.at(-1), "\x1b]7501;state=clear:id=muzzle/1\x1b\\");
+    t.mock.timers.tick(250);
+    assert.equal(terminal.length, 4);
+  } finally {
+    await emit("session_shutdown", {});
+    if (originalTerm === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = originalTerm;
+  }
+});
+
 // H4.4: grace replies and the footer rule, with a fake `muzzle wrap`.
 function fakeWrap(argsLog: string, reply: string): string {
   const fake = join(home, `fake-${Math.random().toString(36).slice(2)}`);

@@ -485,9 +485,8 @@ export function createExtension(deps: Deps = {}) {
       const w = watched.get(toolCallId);
       if (w === undefined) return;
       watched.delete(toolCallId);
-      // Read once more, then make sure no record outlives the call (a killed
-      // muzzle never writes its clear).
-      forward();
+      // A killed muzzle never writes its clear. The poller handles the
+      // remaining calls without rescanning them on every tool result.
       if (w.sent !== "" && !w.sent.includes("state=clear")) send(`\x1b]7501;state=clear:id=muzzle/${w.slot}\x1b\\`);
       rmSync(w.file, { force: true });
       if (watched.size === 0 && poller !== undefined) {

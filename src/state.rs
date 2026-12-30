@@ -193,21 +193,22 @@ pub struct ScopeProbe {
 
 /// One `runs.jsonl` line (spec §Interface, `runs.jsonl`). Defined here so
 /// `admit` can build the `killed: "holder"` record without I/O and `run`
-/// can write it.
+/// can write it. Report can validate a record with borrowed strings when
+/// it falls before the requested period.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunRecord {
+pub struct RunRecord<S = String> {
     pub v: u32,
     /// RFC 3339, UTC, whole seconds.
-    pub end: String,
-    pub rule: Option<String>,
+    pub end: S,
+    pub rule: Option<S>,
     pub slots: u32,
     pub class: Class,
-    pub cfg: Option<String>,
-    pub agent: Option<String>,
-    pub cwd: String,
+    pub cfg: Option<S>,
+    pub agent: Option<S>,
+    pub cwd: S,
     /// Added field (D27a); absent on older lines.
     #[serde(default)]
-    pub repo: Option<String>,
+    pub repo: Option<S>,
     pub waited_s: f64,
     pub ran_s: f64,
     pub exit: Option<i32>,
