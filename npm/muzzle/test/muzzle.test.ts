@@ -9,7 +9,21 @@ import { dirname, join, resolve } from "node:path";
 import { beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createExtension, findMuzzle, forCall, forwardsStatus, GUARD, REMOTE_BASH, reportName, resultLine } from "../extension/muzzle.ts";
+import {
+  createExtension,
+  findMuzzle,
+  forCall,
+  formatQueueStatus,
+  forwardsStatus,
+  GUARD,
+  localStatePath,
+  parseMuzzleStatus,
+  REMOTE_BASH,
+  REMOTE_MUZZLE_STATUS,
+  reportName,
+  resultLine,
+  stateHasWaiters,
+} from "../extension/muzzle.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const BIN = process.env.MUZZLE_BIN ?? resolve(here, "../../../target/debug/muzzle");
@@ -36,6 +50,7 @@ beforeEach(() => {
   // Each test loads a fresh copy; the process-wide claim would refuse it.
   delete (globalThis as any)[GUARD];
   delete (globalThis as any)[REMOTE_BASH];
+  delete (globalThis as any)[REMOTE_MUZZLE_STATUS];
 });
 
 type Handler = (event: any, ctx: any) => any;
@@ -44,7 +59,7 @@ type Handler = (event: any, ctx: any) => any;
 function load(
   findBinary: () => string | null = () => BIN,
   handlers: Record<string, Handler[]> = {},
-  opts: { mode?: string; terminal?: string[] } = {},
+  opts: { mode?: string; hasUI?: boolean; terminal?: string[]; queuePollMs?: number; statePath?: () => string } = {},
 ) {
   const entries: { type: string; data: any }[] = [];
   const status: (string | undefined)[] = [];
@@ -56,8 +71,19 @@ function load(
       entries.push({ type, data });
     },
   };
-  createExtension({ findBinary, tmpRoot: home, writeTerminal: (s) => opts.terminal?.push(s) })(pi as any);
-  const ctx = { cwd: home, mode: opts.mode, ui: { setStatus: (_k: string, t: string | undefined) => status.push(t) } };
+  createExtension({
+    findBinary,
+    tmpRoot: home,
+    writeTerminal: (s) => opts.terminal?.push(s),
+    queuePollMs: opts.queuePollMs,
+    statePath: opts.statePath,
+  })(pi as any);
+  const ctx = {
+    cwd: home,
+    mode: opts.mode,
+    hasUI: opts.hasUI ?? false,
+    ui: { setStatus: (_k: string, t: string | undefined) => status.push(t) },
+  };
   const emit = async (name: string, event: any) => {
     let out;
     for (const h of handlers[name] ?? []) out = await h(event, ctx);
@@ -338,7 +364,7 @@ test("two copies in one pi register once, and a wrapped call gets one result lin
   const second = load(() => BIN, first.handlers);
   assert.deepEqual(
     Object.fromEntries(Object.entries(first.handlers).map(([k, v]) => [k, v.length])),
-    { tool_call: 1, tool_result: 1, session_shutdown: 1 },
+    { session_start: 1, tool_call: 1, tool_result: 1, session_shutdown: 1 },
   );
   const input: Record<string, unknown> = { command: "echo fake-gate" };
   await second.emit("tool_call", call("c", input));
@@ -559,4 +585,170 @@ test("killed before promotion keeps the footer", async () => {
 test("a report without promoted keeps the footer", async () => {
   const { r } = await graceRun({});
   assert.match(r.content.at(-1).text, /muzzle: waited/);
+});
+
+test("queue status helpers: format, parse, fast-path, state path", () => {
+  assert.equal(formatQueueStatus(null), undefined);
+  assert.equal(formatQueueStatus({ held: 4, budget: 16, waiting: 0, slowWaiters: 0 }), undefined);
+  assert.equal(formatQueueStatus({ held: 12, budget: 16, waiting: 2, slowWaiters: 0 }), "muzzle: 2 queued (12/16)");
+  assert.equal(formatQueueStatus({ held: 16, budget: 16, waiting: 3, slowWaiters: 1 }), "muzzle: 3 queued (1 slow, 16/16)");
+  assert.equal(formatQueueStatus({ held: 0, budget: 0, waiting: 1, slowWaiters: 0 }), "muzzle: 1 queued");
+
+  assert.deepEqual(
+    parseMuzzleStatus(JSON.stringify({ held: 8, budget: 16, waiting: [{ pid: 1 }, { pid: 2 }], slow_waiters: 1 })),
+    { held: 8, budget: 16, waiting: 2, slowWaiters: 1 },
+  );
+  assert.equal(parseMuzzleStatus("not json"), null);
+
+  assert.equal(stateHasWaiters(JSON.stringify({ waiters: [] })), false);
+  assert.equal(stateHasWaiters(JSON.stringify({ waiters: [{ ticket: 1 }] })), true);
+  assert.equal(stateHasWaiters("{"), false);
+
+  assert.equal(localStatePath({ XDG_STATE_HOME: "/tmp/custom-state" }), "/tmp/custom-state/muzzle/state.json");
+  assert.match(localStatePath({ XDG_STATE_HOME: "relative/ignored" }), /\/\.local\/state\/muzzle\/state\.json$/);
+});
+
+test("status bar shows local queue while non-empty and clears when drained", async () => {
+  const budget: number = JSON.parse(execFileSync(BIN, ["status", "--json"], { encoding: "utf8" })).budget;
+  const { emit, status } = load(() => BIN, {}, { hasUI: true, queuePollMs: 40 });
+  const hog = spawn(BIN, ["run", "--slots", String(budget), "--", "sleep", "30"], { stdio: "ignore", detached: true });
+  let waiter: ReturnType<typeof spawn> | undefined;
+  try {
+    await until("hog to hold", () => JSON.parse(execFileSync(BIN, ["status", "--json"], { encoding: "utf8" })).held > 0);
+    await emit("session_start", {});
+    // No waiters yet: status bar stays untouched.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(status, []);
+
+    waiter = spawn(BIN, ["run", "--slots", "1", "--", "true"], { stdio: "ignore", detached: true });
+    await until("queue status shown", () => status.some((s) => typeof s === "string" && s.startsWith("muzzle: 1 queued (")));
+    assert.match(status.at(-1)!, new RegExp(`^muzzle: 1 queued \\(${budget}/${budget}\\)$`));
+
+    process.kill(-hog.pid!, "SIGKILL");
+    await new Promise((r) => waiter!.on("exit", r));
+    await until("queue status cleared", () => status.at(-1) === undefined);
+    await emit("session_shutdown", {});
+  } finally {
+    try { process.kill(-hog.pid!, "SIGKILL"); } catch { /* gone */ }
+    if (waiter?.pid) try { process.kill(-waiter.pid, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
+test("status bar stays silent in non-UI modes without polling state.json", async () => {
+  let reads = 0;
+  const { emit, status } = load(() => BIN, {}, {
+    hasUI: false,
+    queuePollMs: 20,
+    statePath: () => {
+      reads++;
+      return join(home, "state/muzzle/state.json");
+    },
+  });
+  await emit("session_start", {});
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(reads, 0);
+  assert.deepEqual(status, []);
+  await emit("session_shutdown", {});
+});
+
+test("queue poll running first with missing binary still emits missing-binary warning on bash tool_call", async () => {
+  mkdirSync(join(home, "state/muzzle"), { recursive: true });
+  writeFileSync(join(home, "state/muzzle/state.json"), JSON.stringify({ v: 1, waiters: [{ ticket: 1 }] }));
+  let lookups = 0;
+  const { emit, status } = load(() => {
+    lookups++;
+    return null;
+  }, {}, { hasUI: true, queuePollMs: 20 });
+  await emit("session_start", {});
+  await until("poll looked up binary", () => lookups > 0);
+  assert.deepEqual(status, []);
+  const input = { command: "fake-gate" };
+  await emit("tool_call", call("c1", input));
+  assert.equal(input.command, "fake-gate");
+  assert.deepEqual(status, ["muzzle not found: bash calls run unwrapped"]);
+  await emit("session_shutdown", {});
+});
+
+test("unspawnable muzzle binary in status poll does not crash pi or stop polling", async () => {
+  mkdirSync(join(home, "state/muzzle"), { recursive: true });
+  writeFileSync(join(home, "state/muzzle/state.json"), JSON.stringify({ v: 1, waiters: [{ ticket: 1 }] }));
+  const bad = join(home, "bad-muzzle");
+  // Non-empty non-executable binary format triggers synchronous ENOEXEC/EBADEXEC on spawn.
+  writeFileSync(bad, "\x00\x00\x00\x00");
+  chmodSync(bad, 0o755);
+  let reads = 0;
+  const { emit, status } = load(() => bad, {}, {
+    hasUI: true,
+    queuePollMs: 25,
+    statePath: () => {
+      reads++;
+      return join(home, "state/muzzle/state.json");
+    },
+  });
+  await emit("session_start", {});
+  await until("poller survived and ticked again", () => reads >= 2);
+  assert.deepEqual(status, []);
+  await emit("session_shutdown", {});
+});
+
+test("non-bash tool_result does not bypass the queue poll interval", async () => {
+  let calls = 0;
+  (globalThis as any)[REMOTE_BASH] = "mule";
+  (globalThis as any)[REMOTE_MUZZLE_STATUS] = async () => {
+    calls++;
+    return { held: 8, budget: 16, waiting: 1, slowWaiters: 0 };
+  };
+  const { emit, status } = load(() => null, {}, { hasUI: true, queuePollMs: 250 });
+  await emit("session_start", {});
+  await until("initial remote queue shown", () => status.at(-1) === "muzzle: 1 queued (8/16)");
+  const before = calls;
+  await emit("tool_result", {
+    type: "tool_result",
+    toolName: "read",
+    toolCallId: "r1",
+    input: { path: "a" },
+    content: [{ type: "text", text: "ok" }],
+    isError: false,
+    details: undefined,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls, before);
+  await emit("session_shutdown", {});
+});
+
+test("remote bash without REMOTE_MUZZLE_STATUS never leaks local queue", async () => {
+  const budget: number = JSON.parse(execFileSync(BIN, ["status", "--json"], { encoding: "utf8" })).budget;
+  (globalThis as any)[REMOTE_BASH] = "other-remote";
+  const { emit, status } = load(() => BIN, {}, { hasUI: true, queuePollMs: 30 });
+  const hog = spawn(BIN, ["run", "--slots", String(budget), "--", "sleep", "30"], { stdio: "ignore", detached: true });
+  let waiter: ReturnType<typeof spawn> | undefined;
+  try {
+    await until("hog to hold", () => JSON.parse(execFileSync(BIN, ["status", "--json"], { encoding: "utf8" })).held > 0);
+    waiter = spawn(BIN, ["run", "--slots", "1", "--", "true"], { stdio: "ignore", detached: true });
+    await until("local waiter queued", () => JSON.parse(execFileSync(BIN, ["status", "--json"], { encoding: "utf8" })).waiting.length === 1);
+    await emit("session_start", {});
+    await new Promise((r) => setTimeout(r, 120));
+    assert.deepEqual(status, []);
+    await emit("session_shutdown", {});
+  } finally {
+    try { process.kill(-hog.pid!, "SIGKILL"); } catch { /* gone */ }
+    if (waiter?.pid) try { process.kill(-waiter.pid, "SIGKILL"); } catch { /* gone */ }
+  }
+});
+
+test("remote bash with REMOTE_MUZZLE_STATUS shows remote queue even without local muzzle", async () => {
+  let remote: { held: number; budget: number; waiting: number; slowWaiters: number } | null = {
+    held: 16,
+    budget: 16,
+    waiting: 2,
+    slowWaiters: 1,
+  };
+  (globalThis as any)[REMOTE_BASH] = "mule";
+  (globalThis as any)[REMOTE_MUZZLE_STATUS] = async () => remote;
+  const { emit, status } = load(() => null, {}, { hasUI: true, queuePollMs: 30 });
+  await emit("session_start", {});
+  await until("remote queue shown", () => status.at(-1) === "muzzle: 2 queued (1 slow, 16/16)");
+  remote = { held: 4, budget: 16, waiting: 0, slowWaiters: 0 };
+  await until("remote queue cleared", () => status.at(-1) === undefined);
+  await emit("session_shutdown", {});
 });

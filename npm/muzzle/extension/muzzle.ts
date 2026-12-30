@@ -33,7 +33,7 @@
 import { execFile } from "node:child_process";
 import { accessSync, closeSync, constants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -115,6 +115,15 @@ const STATUS_TERMINALS = new Set(["rex"]);
 /** How often a queued call's status file is checked. muzzle polls every 250 ms. */
 const STATUS_POLL_MS = 250;
 
+/** How often the status bar checks whether the local host queue is non-empty. */
+const QUEUE_POLL_MS = 2000;
+
+/** Gentler cadence for remote (pi --mule) status polling to keep SSH contention low. */
+const REMOTE_QUEUE_POLL_MS = 5000;
+
+/** Bound on `muzzle status --json` when state.json reports waiters. */
+const STATUS_QUERY_TIMEOUT_MS = 3000;
+
 /** Whether this pi should forward program status: interactive, in a supporting terminal. */
 export function forwardsStatus(mode: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   return mode === "tui" && STATUS_TERMINALS.has(env.TERM_PROGRAM ?? "");
@@ -185,11 +194,88 @@ export const GUARD = Symbol.for("@mu-crew/muzzle/extension");
 /** Set (to the owner's name) while the bash tool runs on another host; shared with mule. */
 export const REMOTE_BASH = Symbol.for("@mu-crew/remote-bash");
 
+/**
+ * Optional remote queue-status provider set alongside REMOTE_BASH by an
+ * extension whose bash runs on another host (e.g. mule). Returns the remote
+ * host's current queue snapshot, or null when empty or unavailable.
+ */
+export const REMOTE_MUZZLE_STATUS = Symbol.for("@mu-crew/remote-muzzle-status");
+
+export interface QueueStatus {
+  held: number;
+  budget: number;
+  waiting: number;
+  slowWaiters: number;
+}
+
+export type RemoteStatusProvider = () => Promise<QueueStatus | null>;
+
+/** Default local state.json path, matching muzzle's Store::open_default. */
+export function localStatePath(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_STATE_HOME;
+  const base = xdg && xdg.startsWith("/") ? xdg : join(homedir(), ".local", "state");
+  return join(base, "muzzle", "state.json");
+}
+
+/** Fast-path check on raw state.json before spawning `muzzle status --json`. */
+export function stateHasWaiters(raw: string): boolean {
+  try {
+    const data = JSON.parse(raw);
+    return Array.isArray(data?.waiters) && data.waiters.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Parse `muzzle status --json` into a QueueStatus snapshot. */
+export function parseMuzzleStatus(raw: string): QueueStatus | null {
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object") return null;
+    const waiting = Array.isArray(data.waiting) ? data.waiting.length : 0;
+    const held = typeof data.held === "number" ? data.held : 0;
+    const budget = typeof data.budget === "number" ? data.budget : 0;
+    const slowWaiters = typeof data.slow_waiters === "number" ? data.slow_waiters : 0;
+    return { held, budget, waiting, slowWaiters };
+  } catch {
+    return null;
+  }
+}
+
+/** Footer status bar text when the queue is non-empty, or undefined when empty. */
+export function formatQueueStatus(s: QueueStatus | null): string | undefined {
+  if (!s || s.waiting <= 0) return undefined;
+  if (s.budget > 0) {
+    const detail = s.slowWaiters > 0 ? `${s.slowWaiters} slow, ${s.held}/${s.budget}` : `${s.held}/${s.budget}`;
+    return `muzzle: ${s.waiting} queued (${detail})`;
+  }
+  return `muzzle: ${s.waiting} queued`;
+}
+
+function queryStatus(bin: string): Promise<QueueStatus | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(bin, ["status", "--json"], { timeout: STATUS_QUERY_TIMEOUT_MS }, (err, stdout) => {
+        if (err) return resolve(null);
+        resolve(parseMuzzleStatus(stdout));
+      });
+    } catch {
+      // Synchronous spawn errors (e.g. EBADEXEC/EBADARCH/ENOEXEC) must never
+      // reject out of the background timer and crash pi.
+      resolve(null);
+    }
+  });
+}
+
 export interface Deps {
   findBinary?: () => string | null;
   tmpRoot?: string;
   /** Where forwarded status goes: pi's terminal. */
   writeTerminal?: (s: string) => void;
+  /** Queue status bar poll interval (ms). */
+  queuePollMs?: number;
+  /** Override local state.json path (for tests). */
+  statePath?: () => string;
 }
 
 export function createExtension(deps: Deps = {}) {
@@ -200,6 +286,7 @@ export function createExtension(deps: Deps = {}) {
     const claim = {};
     g[GUARD] = claim;
     let bin: string | null | undefined;
+    let missingWarned = false;
     let reportDir: string | undefined;
     const pending = new Map<string, string>();
     // A wrap-failure warning is on the footer; the next good wrap clears it.
@@ -247,13 +334,99 @@ export function createExtension(deps: Deps = {}) {
       }
     };
 
-    const warn = (ctx: { ui: { setStatus(key: string, text: string | undefined): void } }, text: string | undefined) => {
+    type StatusUI = { setStatus(key: string, text: string | undefined): void };
+    let statusUI: StatusUI | undefined;
+    let warningText: string | undefined;
+    let queueText: string | undefined;
+    let renderedStatus: string | undefined;
+
+    const syncStatus = (ui: StatusUI | undefined = statusUI) => {
+      if (!ui) return;
+      const desired = warningText ?? queueText;
+      if (desired === renderedStatus) return;
+      renderedStatus = desired;
       try {
-        ctx.ui.setStatus("muzzle", text);
+        ui.setStatus("muzzle", desired);
       } catch {
         // no UI in this mode
       }
     };
+
+    const warn = (ctx: { ui: StatusUI }, text: string | undefined) => {
+      warningText = text;
+      syncStatus(ctx.ui);
+    };
+
+    const pollDelayMs = () => deps.queuePollMs ?? (g[REMOTE_BASH] !== undefined ? REMOTE_QUEUE_POLL_MS : QUEUE_POLL_MS);
+    const getStatePath = deps.statePath ?? (() => localStatePath());
+    let queueTimer: ReturnType<typeof setTimeout> | undefined;
+    let queueGen = 0;
+
+    const stopQueuePoll = () => {
+      queueGen++;
+      if (queueTimer !== undefined) {
+        clearTimeout(queueTimer);
+        queueTimer = undefined;
+      }
+      queueText = undefined;
+      syncStatus();
+      statusUI = undefined;
+    };
+
+    const readQueueStatus = async (): Promise<QueueStatus | null> => {
+      if (process.env.MUZZLE_PI === "0") return null;
+      if (g[REMOTE_BASH] !== undefined) {
+        const provider = g[REMOTE_MUZZLE_STATUS];
+        if (typeof provider !== "function") return null;
+        try {
+          return await (provider as RemoteStatusProvider)();
+        } catch {
+          return null;
+        }
+      }
+      let raw: string;
+      try {
+        raw = readFileSync(getStatePath(), "utf8");
+      } catch {
+        return null;
+      }
+      if (!stateHasWaiters(raw)) return null;
+      if (bin === undefined) bin = findBinary();
+      if (bin === null) return null;
+      const snapshot = await queryStatus(bin);
+      // Re-check after await: a remote extension may have claimed REMOTE_BASH
+      // while the local status query was in flight.
+      if (g[REMOTE_BASH] !== undefined) return null;
+      return snapshot;
+    };
+
+    const scheduleQueuePoll = (gen: number, delayMs: number) => {
+      if (gen !== queueGen) return;
+      queueTimer = setTimeout(async () => {
+        queueTimer = undefined;
+        if (gen !== queueGen) return;
+        try {
+          const snapshot = await readQueueStatus();
+          if (gen !== queueGen) return;
+          queueText = formatQueueStatus(snapshot);
+          syncStatus();
+        } catch {
+          // Status bar is a courtesy; never crash pi or break the poll loop.
+        } finally {
+          if (gen === queueGen) scheduleQueuePoll(gen, pollDelayMs());
+        }
+      }, delayMs);
+      queueTimer.unref?.();
+    };
+
+    pi.on("session_start", (_event, ctx) => {
+      stopQueuePoll();
+      if (!ctx.hasUI) return;
+      statusUI = ctx.ui;
+      // Wait one poll interval before the first tick so sibling extensions
+      // (including async session_start handlers before mule) settle first.
+      scheduleQueuePoll(queueGen, deps.queuePollMs ?? Math.min(500, QUEUE_POLL_MS));
+    });
 
     pi.on("tool_call", async (event, ctx) => {
       try {
@@ -261,12 +434,16 @@ export function createExtension(deps: Deps = {}) {
         if (process.env.MUZZLE_PI === "0" || g[REMOTE_BASH] !== undefined) return;
         const input = event.input as { command?: unknown; timeout?: unknown };
         if (typeof input.command !== "string") return;
-        if (bin === undefined) {
-          bin = findBinary();
-          // Looked up once per runtime, so the warning shows once.
-          if (bin === null) warn(ctx, "muzzle not found: bash calls run unwrapped");
+        if (bin === undefined) bin = findBinary();
+        if (bin === null) {
+          // Looked up once per runtime, so the warning shows once even if the
+          // background queue poller already cached bin = null.
+          if (!missingWarned) {
+            missingWarned = true;
+            warn(ctx, "muzzle not found: bash calls run unwrapped");
+          }
+          return;
         }
-        if (bin === null) return;
         // Belt and braces for the guard: our own rewrite is never rewritten.
         if (input.command.startsWith(`${shellQuote(bin)} run `)) return;
         const timeout = typeof input.timeout === "number" ? input.timeout : undefined;
@@ -299,6 +476,11 @@ export function createExtension(deps: Deps = {}) {
 
     pi.on("tool_result", async (event) => {
       unwatch(event.toolCallId);
+      if (event.toolName === "bash" && queueText !== undefined && queueTimer !== undefined) {
+        clearTimeout(queueTimer);
+        queueTimer = undefined;
+        scheduleQueuePoll(queueGen, 0);
+      }
       const report = pending.get(event.toolCallId);
       if (report === undefined) return;
       pending.delete(event.toolCallId);
@@ -326,6 +508,7 @@ export function createExtension(deps: Deps = {}) {
     });
 
     pi.on("session_shutdown", async () => {
+      stopQueuePoll();
       for (const id of [...watched.keys()]) unwatch(id);
       if (g[GUARD] === claim) delete g[GUARD];
       if (reportDir) rmSync(reportDir, { recursive: true, force: true });
