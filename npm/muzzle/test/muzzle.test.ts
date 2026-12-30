@@ -943,7 +943,7 @@ exit 1
   clock += 70_000;
   const expired = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
   await expired.emit("session_start", {});
-  await until("expired cache re-ran report", () => reportCalls() === 2);
+  await until("expired cache re-ran report", () => reportCalls() === 2 && expired.widgets.some((w) => w?.[0]?.includes("weight suggestions")));
   await expired.emit("session_shutdown", {});
 
   // Backwards clock (future checked_ms) invalidates cache instead of pinning it.
