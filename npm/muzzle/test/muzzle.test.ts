@@ -3,7 +3,7 @@
 // Each test gets a private XDG config and state.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { beforeEach, test } from "node:test";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   createExtension,
+  evaluateAdvice,
   findMuzzle,
   forCall,
   formatQueueStatus,
@@ -59,10 +60,21 @@ type Handler = (event: any, ctx: any) => any;
 function load(
   findBinary: () => string | null = () => BIN,
   handlers: Record<string, Handler[]> = {},
-  opts: { mode?: string; hasUI?: boolean; terminal?: string[]; queuePollMs?: number; statePath?: () => string } = {},
+  opts: {
+    mode?: string;
+    hasUI?: boolean;
+    terminal?: string[];
+    queuePollMs?: number;
+    statePath?: () => string;
+    adviseDelayMs?: number;
+    adviseTtlMs?: number;
+    unwrappedSlowMs?: number;
+    now?: () => number;
+  } = {},
 ) {
   const entries: { type: string; data: any }[] = [];
   const status: (string | undefined)[] = [];
+  const widgets: (string[] | undefined)[] = [];
   const pi = {
     on(name: string, h: Handler) {
       (handlers[name] ??= []).push(h);
@@ -77,19 +89,26 @@ function load(
     writeTerminal: (s) => opts.terminal?.push(s),
     queuePollMs: opts.queuePollMs,
     statePath: opts.statePath,
+    adviseDelayMs: opts.adviseDelayMs ?? -1,
+    adviseTtlMs: opts.adviseTtlMs,
+    unwrappedSlowMs: opts.unwrappedSlowMs,
+    now: opts.now,
   })(pi as any);
   const ctx = {
     cwd: home,
     mode: opts.mode,
     hasUI: opts.hasUI ?? false,
-    ui: { setStatus: (_k: string, t: string | undefined) => status.push(t) },
+    ui: {
+      setStatus: (_k: string, t: string | undefined) => status.push(t),
+      setWidget: (_k: string, lines: string[] | undefined) => widgets.push(lines),
+    },
   };
   const emit = async (name: string, event: any) => {
     let out;
     for (const h of handlers[name] ?? []) out = await h(event, ctx);
     return out;
   };
-  return { emit, entries, status, handlers };
+  return { emit, entries, status, widgets, handlers };
 }
 
 function call(id: string, input: Record<string, unknown>) {
@@ -750,5 +769,204 @@ test("remote bash with REMOTE_MUZZLE_STATUS shows remote queue even without loca
   await until("remote queue shown", () => status.at(-1) === "muzzle: 2 queued (1 slow, 16/16)");
   remote = { held: 4, budget: 16, waiting: 0, slowWaiters: 0 };
   await until("remote queue cleared", () => status.at(-1) === undefined);
+  await emit("session_shutdown", {});
+});
+
+test("evaluateAdvice heuristics: config errors, warnings, OOM, weight drift, anonymous rows, machine drift", () => {
+  assert.equal(evaluateAdvice({ config_exists: true, config_error: null, rules: 5, warnings: [] }, { rules: [] }), null);
+  assert.match(evaluateAdvice({ config_error: "bad toml" }, null)!, /config error/);
+  // Missing config with built-in default rules (rules: 3) does not say "no rules configured".
+  assert.equal(evaluateAdvice({ config_exists: false, config_error: null, rules: 3, warnings: [] }, null), null);
+  assert.match(evaluateAdvice({ config_exists: true, rules: 0 }, null)!, /no rules configured/);
+  assert.match(evaluateAdvice({ config_exists: true, rules: 3, warnings: ["stale hook"] }, null)!, /1 doctor warning/);
+  // OOM detected even when capped at current slots or another suggestion won.
+  assert.match(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { rules: [{ rule: "gate", oom: 1, slots: 8, suggest: { slots: 8, tag: "oom" } }] },
+    )!,
+    /1 rule hit OOM/,
+  );
+  // Anonymous (rule: null) rows are ignored.
+  assert.equal(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { rules: [{ rule: null, oom: 0, slots: 2, suggest: { slots: 6, tag: "measured" } }] },
+    ),
+    null,
+  );
+  // Single 1-slot drift is ignored as minor noise.
+  assert.equal(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { rules: [{ rule: "lint", slots: 2, suggest: { slots: 1, tag: "measured" } }] },
+    ),
+    null,
+  );
+  // Single >=2-slot drift or >=2 drifted rules triggers re-tune banner.
+  assert.match(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { rules: [{ rule: "cargo-test", slots: 2, suggest: { slots: 5, tag: "measured" } }] },
+    )!,
+    /1 rule has weight suggestions/,
+  );
+  assert.match(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      {
+        rules: [
+          { rule: "a", slots: 2, suggest: { slots: 1, tag: "measured" } },
+          { rule: "b", slots: 3, suggest: { slots: 4, tag: "experiment" } },
+        ],
+      },
+    )!,
+    /2 rules have weight suggestions/,
+  );
+  // Machine-level blocked-idle and unclaimed load.
+  assert.match(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { machine: { runs: 25, held_slot_s: 100, blocked_idle_slot_s: 30, queue_nonempty: 0.1 }, rules: [] },
+    )!,
+    /blocked-idle/,
+  );
+  assert.match(
+    evaluateAdvice(
+      { config_exists: true, rules: 3, warnings: [] },
+      { machine: { runs: 25, budget: 16, unclaimed_load: { n: 25, p50: 8, p90: 13 } }, rules: [] },
+    )!,
+    /unclaimed load/,
+  );
+});
+
+test("real muzzle binary: broken config (exit 2) shows config error banner; missing config does not say no rules configured", async () => {
+  // Broken config.toml -> real doctor --json exits 2 with valid JSON.
+  writeFileSync(join(home, "config/muzzle/config.toml"), "bogus = [\n");
+  const broken = load(() => BIN, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10 });
+  await broken.emit("session_start", {});
+  await until("config error banner shown", () => broken.widgets.some((w) => w?.[0]?.includes("config error")));
+  await broken.emit("session_shutdown", {});
+
+  // Missing config.toml -> real doctor --json returns config_exists: false, rules: 3.
+  rmSync(join(home, "config/muzzle/config.toml"), { force: true });
+  const missing = load(() => BIN, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10 });
+  await missing.emit("session_start", {});
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(!missing.widgets.some((w) => w?.[0]?.includes("no rules configured")), JSON.stringify(missing.widgets));
+  await missing.emit("session_shutdown", {});
+});
+
+test("re-tune banner caches report by config_hash + TTL, handles future checked_ms, suppresses stale config edits, and skips remote", async () => {
+  mkdirSync(join(home, "state/muzzle"), { recursive: true });
+  writeFileSync(join(home, "state/muzzle/runs.jsonl"), '{"rule":"a","cfg":"hash1"}\n');
+  const callsLog = join(home, "advise-calls.log");
+  const hashFile = join(home, "fake-hash");
+  writeFileSync(hashFile, "hash1");
+  const fake = join(home, "fake-advise-muzzle");
+  writeFileSync(
+    fake,
+    `#!/bin/sh
+echo "$1" >> ${JSON.stringify(callsLog)}
+h=$(cat ${JSON.stringify(hashFile)})
+if [ "$1" = "doctor" ]; then
+  echo "{\\"config_exists\\":true,\\"config_error\\":null,\\"config_hash\\":\\"$h\\",\\"rules\\":5,\\"warnings\\":[]}"
+  exit 0
+fi
+if [ "$1" = "report" ]; then
+  echo '{"machine":{"runs":10},"rules":[{"rule":"a","slots":2,"suggest":{"slots":5,"tag":"measured"}}]}'
+  exit 0
+fi
+exit 1
+`,
+  );
+  chmodSync(fake, 0o755);
+  const reportCalls = () => readFileSync(callsLog, "utf8").trim().split("\n").filter((l) => l === "report").length;
+
+  let clock = 1_000_000;
+  const first = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await first.emit("session_start", {});
+  await until("banner displayed", () => first.widgets.some((w) => w?.[0]?.includes("weight suggestions")));
+  assert.equal(reportCalls(), 1);
+  await first.emit("session_shutdown", {});
+
+  // Second session within TTL reuses cached report: zero extra `report` calls.
+  clock += 10_000;
+  const second = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await second.emit("session_start", {});
+  await until("cached banner displayed", () => second.widgets.some((w) => w?.[0]?.includes("weight suggestions")));
+  assert.equal(reportCalls(), 1);
+  await second.emit("session_shutdown", {});
+
+  // Local session past TTL re-runs `report`.
+  clock += 70_000;
+  const expired = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await expired.emit("session_start", {});
+  await until("expired cache re-ran report", () => reportCalls() === 2);
+  await expired.emit("session_shutdown", {});
+
+  // Backwards clock (future checked_ms) invalidates cache instead of pinning it.
+  clock -= 50_000;
+  const skewed = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await skewed.emit("session_start", {});
+  await until("future checked_ms re-ran report", () => reportCalls() === 3);
+  await skewed.emit("session_shutdown", {});
+
+  // Config edited (new config_hash) before any new run lands -> suppresses stale banner without calling report.
+  writeFileSync(hashFile, "hash2");
+  clock += 100_000;
+  const edited = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await edited.emit("session_start", {});
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(reportCalls(), 3);
+  assert.deepEqual(edited.widgets, []);
+  await edited.emit("session_shutdown", {});
+
+  // Remote session (REMOTE_BASH set) skips local advice completely.
+  (globalThis as any)[REMOTE_BASH] = "mule";
+  const remote = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
+  await remote.emit("session_start", {});
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(reportCalls(), 3);
+  assert.deepEqual(remote.widgets, []);
+  await remote.emit("session_shutdown", {});
+});
+
+test("in-extension heuristic ignores fast calls and manual muzzle run, banners after 2 slow unwrapped calls", async () => {
+  let clock = 10_000;
+  const { emit, widgets } = load(() => BIN, {}, { hasUI: true, queuePollMs: 5000, unwrappedSlowMs: 30_000, now: () => clock });
+  await emit("session_start", {});
+
+  // Two fast unwrapped calls -> no banner.
+  for (const id of ["f1", "f2"]) {
+    const inp = { command: "ls -la" };
+    await emit("tool_call", call(id, inp));
+    clock += 100;
+    await emit("tool_result", result(id, inp, "ok"));
+  }
+  assert.deepEqual(widgets, []);
+
+  // Two slow manually-wrapped `muzzle run` calls -> not counted as unwrapped.
+  for (const id of ["m1", "m2"]) {
+    const inp = { command: "muzzle run -- sleep 1" };
+    await emit("tool_call", call(id, inp));
+    clock += 35_000;
+    await emit("tool_result", result(id, inp, "ok"));
+  }
+  assert.deepEqual(widgets, []);
+
+  // Two slow unmatched calls -> banner appears.
+  const input1 = { command: "ls -la" };
+  await emit("tool_call", call("u1", input1));
+  clock += 35_000;
+  await emit("tool_result", result("u1", input1, "ok"));
+  assert.deepEqual(widgets, []);
+
+  const input2 = { command: "ls -la" };
+  await emit("tool_call", call("u2", input2));
+  clock += 35_000;
+  await emit("tool_result", result("u2", input2, "ok"));
+  assert.equal(widgets.length, 1);
+  assert.match(widgets[0]![0], /2 slow unwrapped bash calls \(>=30s\)/);
   await emit("session_shutdown", {});
 });

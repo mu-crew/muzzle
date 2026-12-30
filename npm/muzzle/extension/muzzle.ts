@@ -31,10 +31,10 @@
 // the call as it is. A throwing tool_call handler blocks the tool in pi, so
 // every path is caught.
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const PLATFORM_PACKAGES: Record<string, string> = {
@@ -123,6 +123,21 @@ const REMOTE_QUEUE_POLL_MS = 5000;
 
 /** Bound on `muzzle status --json` when state.json reports waiters. */
 const STATUS_QUERY_TIMEOUT_MS = 3000;
+
+/** Delay before running the once-per-session re-config/re-tune advice check. */
+const ADVISE_DELAY_MS = 1500;
+
+/** How long a cached advice check stays fresh (unless config mtime changes). */
+const ADVISE_TTL_MS = 12 * 60 * 60 * 1000;
+
+/** Bound on `muzzle doctor --json` / `muzzle report --since 7d --json`. */
+const ADVISE_QUERY_TIMEOUT_MS = 5000;
+
+/** Unwrapped local bash call duration that counts as a slow unmatched command. */
+const UNWRAPPED_SLOW_MS = 30_000;
+
+/** Slow unwrapped bash calls in one session before suggesting a new rule. */
+const UNWRAPPED_SLOW_THRESHOLD = 2;
 
 /** Whether this pi should forward program status: interactive, in a supporting terminal. */
 export function forwardsStatus(mode: string | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -267,6 +282,145 @@ function queryStatus(bin: string): Promise<QueueStatus | null> {
   });
 }
 
+export interface DoctorReport {
+  config_exists?: boolean;
+  config_error?: string | null;
+  config_hash?: string | null;
+  rules?: number | null;
+  warnings?: unknown[];
+}
+
+export interface TuneReport {
+  machine?: {
+    runs?: number;
+    budget?: number;
+    blocked_idle_slot_s?: number;
+    held_slot_s?: number;
+    queue_nonempty?: number;
+    unclaimed_load?: { n?: number; p50?: number; p90?: number } | null;
+  };
+  rules?: Array<{
+    rule?: string | null;
+    clean?: number;
+    oom?: number;
+    slots?: number | null;
+    suggest?: { slots?: number | null; tag?: string | null } | null;
+  }>;
+}
+
+export interface AdviseCache {
+  checked_ms: number;
+  config_hash: string | null;
+  banner: string | null;
+}
+
+/** Read the last run's `cfg` hash from the tail of runs.jsonl (O(1), no full scan). */
+export function lastRunConfigHash(runsPath: string): string | null {
+  let fd: number | undefined;
+  try {
+    const size = statSync(runsPath).size;
+    if (size === 0) return null;
+    const len = Math.min(size, 4096);
+    const buf = Buffer.alloc(len);
+    fd = openSync(runsPath, "r");
+    readSync(fd, buf, 0, len, size - len);
+    const lines = buf.toString("utf8").trimEnd().split("\n");
+    const last = lines[lines.length - 1];
+    if (!last) return null;
+    const parsed = JSON.parse(last);
+    return typeof parsed?.cfg === "string" ? parsed.cfg : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Doctor-only heuristic (run live per session; never cached). */
+export function evaluateDoctorAdvice(doctor: DoctorReport | null): string | null {
+  if (!doctor) return null;
+  if (doctor.config_error) return "muzzle: config error — run `muzzle doctor`";
+  if (doctor.rules === 0) return "muzzle: no rules configured — run `muzzle doctor`";
+  if (Array.isArray(doctor.warnings) && doctor.warnings.length > 0) {
+    const n = doctor.warnings.length;
+    return `muzzle: ${n} doctor ${n === 1 ? "warning" : "warnings"} — run \`muzzle doctor\``;
+  }
+  return null;
+}
+
+/** Report-only heuristic (cached by config_hash + TTL). */
+export function evaluateReportAdvice(report: TuneReport | null): string | null {
+  if (!report) return null;
+  const named = (Array.isArray(report.rules) ? report.rules : []).filter(
+    (r) => typeof r.rule === "string" && r.rule.length > 0,
+  );
+  const oomRules = named.filter((r) => (r.oom ?? 0) > 0 || r.suggest?.tag === "oom");
+  if (oomRules.length > 0) {
+    const n = oomRules.length;
+    return `muzzle: ${n} ${n === 1 ? "rule" : "rules"} hit OOM — re-tune with \`muzzle report --since 7d\``;
+  }
+  const drifted = named.filter(
+    (r) =>
+      (r.suggest?.tag === "measured" || r.suggest?.tag === "experiment") &&
+      typeof r.suggest.slots === "number" &&
+      typeof r.slots === "number" &&
+      r.suggest.slots !== r.slots,
+  );
+  const bigDelta = drifted.some((r) => Math.abs(r.suggest!.slots! - r.slots!) >= 2);
+  if (drifted.length >= 2 || bigDelta) {
+    const n = drifted.length;
+    return `muzzle: ${n} ${n === 1 ? "rule has" : "rules have"} weight suggestions — run \`muzzle report --since 7d\``;
+  }
+  const m = report.machine;
+  if (m && (m.runs ?? 0) >= 20) {
+    if (
+      typeof m.held_slot_s === "number" &&
+      m.held_slot_s > 0 &&
+      typeof m.blocked_idle_slot_s === "number" &&
+      m.blocked_idle_slot_s / m.held_slot_s >= 0.25 &&
+      (m.queue_nonempty ?? 0) >= 0.05
+    ) {
+      return "muzzle: high blocked-idle queue — re-tune with `muzzle report --since 7d`";
+    }
+    if (
+      m.unclaimed_load &&
+      (m.unclaimed_load.n ?? 0) >= 20 &&
+      typeof m.unclaimed_load.p90 === "number" &&
+      typeof m.budget === "number" &&
+      m.budget > 0 &&
+      m.unclaimed_load.p90 >= m.budget * 0.75
+    ) {
+      return `muzzle: high unclaimed load (p90 ${m.unclaimed_load.p90.toFixed(1)} cores) — check unmatched heavy commands`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Pure heuristic: decide whether `doctor --json` + `report --since 7d --json`
+ * warrant a re-config or re-tune banner. Returns one concise line or null.
+ */
+export function evaluateAdvice(doctor: DoctorReport | null, report: TuneReport | null): string | null {
+  return evaluateDoctorAdvice(doctor) ?? evaluateReportAdvice(report);
+}
+
+function execJson<T>(bin: string, args: string[], timeout: number, allowNonZero = false): Promise<T | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(bin, args, { timeout }, (err, stdout) => {
+        if (err && (!allowNonZero || !stdout)) return resolve(null);
+        try {
+          resolve(JSON.parse(stdout) as T);
+        } catch {
+          resolve(null);
+        }
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 export interface Deps {
   findBinary?: () => string | null;
   tmpRoot?: string;
@@ -276,6 +430,14 @@ export interface Deps {
   queuePollMs?: number;
   /** Override local state.json path (for tests). */
   statePath?: () => string;
+  /** Delay before once-per-session advice check (ms; 0 disables in tests unless set). */
+  adviseDelayMs?: number;
+  /** Override advice cache TTL (ms). */
+  adviseTtlMs?: number;
+  /** Override slow unwrapped bash threshold (ms, for tests). */
+  unwrappedSlowMs?: number;
+  /** Override wall clock (for tests). */
+  now?: () => number;
 }
 
 export function createExtension(deps: Deps = {}) {
@@ -334,11 +496,25 @@ export function createExtension(deps: Deps = {}) {
       }
     };
 
-    type StatusUI = { setStatus(key: string, text: string | undefined): void };
+    type StatusUI = {
+      setStatus(key: string, text: string | undefined): void;
+      setWidget?(key: string, lines: string[] | undefined): void;
+    };
     let statusUI: StatusUI | undefined;
     let warningText: string | undefined;
     let queueText: string | undefined;
     let renderedStatus: string | undefined;
+    let renderedBanner: string | undefined;
+
+    const setBanner = (text: string | undefined, ui: StatusUI | undefined = statusUI) => {
+      if (!ui?.setWidget || text === renderedBanner) return;
+      renderedBanner = text;
+      try {
+        ui.setWidget("muzzle-advise", text ? [text] : undefined);
+      } catch {
+        // no UI in this mode
+      }
+    };
 
     const syncStatus = (ui: StatusUI | undefined = statusUI) => {
       if (!ui) return;
@@ -359,8 +535,15 @@ export function createExtension(deps: Deps = {}) {
 
     const pollDelayMs = () => deps.queuePollMs ?? (g[REMOTE_BASH] !== undefined ? REMOTE_QUEUE_POLL_MS : QUEUE_POLL_MS);
     const getStatePath = deps.statePath ?? (() => localStatePath());
+    const adviseDelayMs = deps.adviseDelayMs ?? ADVISE_DELAY_MS;
+    const adviseTtlMs = deps.adviseTtlMs ?? ADVISE_TTL_MS;
+    const unwrappedSlowMs = deps.unwrappedSlowMs ?? UNWRAPPED_SLOW_MS;
+    const now = deps.now ?? (() => Date.now());
     let queueTimer: ReturnType<typeof setTimeout> | undefined;
+    let adviseTimer: ReturnType<typeof setTimeout> | undefined;
     let queueGen = 0;
+    const unwrappedStarted = new Map<string, number>();
+    let unwrappedSlowCount = 0;
 
     const stopQueuePoll = () => {
       queueGen++;
@@ -368,9 +551,69 @@ export function createExtension(deps: Deps = {}) {
         clearTimeout(queueTimer);
         queueTimer = undefined;
       }
+      if (adviseTimer !== undefined) {
+        clearTimeout(adviseTimer);
+        adviseTimer = undefined;
+      }
       queueText = undefined;
       syncStatus();
+      setBanner(undefined);
       statusUI = undefined;
+      unwrappedStarted.clear();
+      unwrappedSlowCount = 0;
+    };
+
+    const runAdviseCheck = async (gen: number) => {
+      if (gen !== queueGen || process.env.MUZZLE_PI === "0" || g[REMOTE_BASH] !== undefined) return;
+      if (bin === undefined) bin = findBinary();
+      if (bin === null) return;
+      // Always run `doctor --json` live (fast; exits 2 on config_error and 125
+      // on state errors while still printing valid JSON).
+      const doctor = await execJson<DoctorReport>(bin, ["doctor", "--json"], ADVISE_QUERY_TIMEOUT_MS, true);
+      if (gen !== queueGen || g[REMOTE_BASH] !== undefined || doctor === null) return;
+      const doctorBanner = evaluateDoctorAdvice(doctor);
+      if (doctorBanner) {
+        setBanner(doctorBanner);
+        return;
+      }
+      const stateDir = dirname(getStatePath());
+      const runsPath = join(stateDir, "runs.jsonl");
+      let hasRuns = false;
+      try {
+        hasRuns = statSync(runsPath).size > 0;
+      } catch {
+        // no runs.jsonl yet
+      }
+      if (!hasRuns) return;
+      const configHash = typeof doctor.config_hash === "string" ? doctor.config_hash : null;
+      // If the user edited config after the latest recorded run, report.slots
+      // still reflects the old config — wait until a run lands under the new hash.
+      const lastCfg = lastRunConfigHash(runsPath);
+      if (configHash && lastCfg && lastCfg !== configHash) return;
+      const cachePath = join(stateDir, "pi-advise.json");
+      const ts = now();
+      try {
+        const cached = JSON.parse(readFileSync(cachePath, "utf8")) as AdviseCache;
+        const age = typeof cached?.checked_ms === "number" ? ts - cached.checked_ms : -1;
+        if (age >= 0 && age < adviseTtlMs && cached.config_hash === configHash) {
+          if (gen === queueGen && g[REMOTE_BASH] === undefined && typeof cached.banner === "string") {
+            setBanner(cached.banner);
+          }
+          return;
+        }
+      } catch {
+        // cache miss or corrupt
+      }
+      const report = await execJson<TuneReport>(bin, ["report", "--since", "7d", "--json"], ADVISE_QUERY_TIMEOUT_MS);
+      if (gen !== queueGen || g[REMOTE_BASH] !== undefined || report === null) return;
+      const banner = evaluateReportAdvice(report);
+      try {
+        mkdirSync(stateDir, { recursive: true });
+        writeFileSync(cachePath, JSON.stringify({ checked_ms: ts, config_hash: configHash, banner }));
+      } catch {
+        // cache write is best-effort
+      }
+      if (gen === queueGen && g[REMOTE_BASH] === undefined && banner) setBanner(banner);
     };
 
     const readQueueStatus = async (): Promise<QueueStatus | null> => {
@@ -426,6 +669,14 @@ export function createExtension(deps: Deps = {}) {
       // Wait one poll interval before the first tick so sibling extensions
       // (including async session_start handlers before mule) settle first.
       scheduleQueuePoll(queueGen, deps.queuePollMs ?? Math.min(500, QUEUE_POLL_MS));
+      if (adviseDelayMs >= 0) {
+        const gen = queueGen;
+        adviseTimer = setTimeout(() => {
+          adviseTimer = undefined;
+          void runAdviseCheck(gen);
+        }, adviseDelayMs);
+        adviseTimer.unref?.();
+      }
     });
 
     pi.on("tool_call", async (event, ctx) => {
@@ -452,7 +703,20 @@ export function createExtension(deps: Deps = {}) {
           wrapWarned = false;
           warn(ctx, undefined);
         }
-        if (wrapped === null || !wrapped.startsWith("muzzle run ")) return;
+        if (wrapped === null || !wrapped.startsWith("muzzle run ")) {
+          // Do not count commands that already invoke `muzzle run` manually.
+          if (!/(?:^|[;&|]\s*|\/)muzzle\s+run\b/.test(input.command)) {
+            const ts = now();
+            // Prune stale entries from blocked/aborted calls that never emit tool_result.
+            if (unwrappedStarted.size >= 64) {
+              for (const [k, t] of unwrappedStarted) {
+                if (ts - t > 3_600_000) unwrappedStarted.delete(k);
+              }
+            }
+            unwrappedStarted.set(event.toolCallId, ts);
+          }
+          return;
+        }
         reportDir ??= mkdtempSync(join(deps.tmpRoot ?? tmpdir(), "muzzle-pi-"));
         const report = join(reportDir, reportName(event.toolCallId));
         rmSync(report, { force: true });
@@ -482,7 +746,20 @@ export function createExtension(deps: Deps = {}) {
         scheduleQueuePoll(queueGen, 0);
       }
       const report = pending.get(event.toolCallId);
-      if (report === undefined) return;
+      if (report === undefined) {
+        const startedAt = unwrappedStarted.get(event.toolCallId);
+        if (startedAt !== undefined) {
+          unwrappedStarted.delete(event.toolCallId);
+          if (now() - startedAt >= unwrappedSlowMs) {
+            unwrappedSlowCount++;
+            if (unwrappedSlowCount >= UNWRAPPED_SLOW_THRESHOLD && renderedBanner === undefined && g[REMOTE_BASH] === undefined) {
+              const secs = Math.round(unwrappedSlowMs / 1000);
+              setBanner(`muzzle: ${unwrappedSlowCount} slow unwrapped bash calls (>=${secs}s) — consider adding a rule (\`muzzle match\`)`);
+            }
+          }
+        }
+        return;
+      }
       pending.delete(event.toolCallId);
       let r: Report;
       try {
