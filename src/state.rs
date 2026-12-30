@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::admit::Class;
+use crate::admit::{AdmitConfig, Class};
 
 /// The `state.json` schema version. A newer file is refused rather than
 /// rewritten, so an older muzzle can't drop fields it doesn't know.
@@ -25,11 +25,6 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// D17a: stored budget values are cleared once the file has been idle (no
 /// holders, no waiters) for longer than this.
 pub const BUDGET_TTL_MS: u64 = 60 * 60 * 1000;
-
-/// How far a poll lets the stored `seen_ms` fall behind before it writes the
-/// file for that alone. Half of `run::HEARTBEAT`, so a pruned holder's run
-/// end is no less exact with waiters than without.
-const SEEN_FRESH_MS: u64 = 1_000;
 
 /// The whole of `state.json`. Times are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,17 +341,17 @@ impl State {
     }
 
     /// Whether a poll that turned `loaded` into `self` must save it: on any
-    /// change but a `seen_ms` less than [`SEEN_FRESH_MS`] ahead of the stored
+    /// change but a `seen_ms` less than `seen_window_ms` ahead of the stored
     /// one. All else counts, new fields included, so a transition can't be
     /// skipped by leaving it off a list. A `seen_ms` going back (a stepped
     /// clock) is saved too, or it would stay in the future.
-    fn needs_save(&self, loaded: &State) -> bool {
+    fn needs_save(&self, loaded: &State, seen_window_ms: u64) -> bool {
         let mut new = self.clone();
         for (h, was) in new.holders.iter_mut().zip(&loaded.holders) {
             if let (Some(now), Some(then)) = (h.seen_ms, was.seen_ms)
                 && now
                     .checked_sub(then)
-                    .is_some_and(|behind| behind < SEEN_FRESH_MS)
+                    .is_some_and(|behind| behind < seen_window_ms)
             {
                 h.seen_ms = was.seen_ms;
             }
@@ -462,14 +457,17 @@ impl Store {
     /// to do: the file is written only if a run ended or
     /// [`State::needs_save`] says so. When every poll wrote, 50 waiters
     /// asked for 200 fsyncs a second under the one lock, more than the disk
-    /// gives, and each lock wait took seconds.
+    /// gives, and each lock wait took seconds. `cfg` is what the pass admits
+    /// with: it bounds how stale a sighting may get
+    /// ([`AdmitConfig::seen_window_ms`]).
     pub fn poll_logged<T>(
         &self,
         now_ms: u64,
+        cfg: AdmitConfig,
         f: impl FnOnce(&mut State) -> anyhow::Result<(T, Vec<RunRecord>)>,
     ) -> anyhow::Result<T> {
         let mut out = None;
-        self.poll_logged_if(now_ms, |s| {
+        self.poll_logged_if(now_ms, cfg, |s| {
             let (t, records) = f(s)?;
             out = Some(t);
             Ok(Some(records))
@@ -482,9 +480,10 @@ impl Store {
     pub fn poll_logged_if(
         &self,
         now_ms: u64,
+        cfg: AdmitConfig,
         f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
     ) -> anyhow::Result<bool> {
-        self.locked_logged(now_ms, true, f)
+        self.locked_logged(now_ms, Some(cfg), f)
     }
 
     /// [`Store::update_logged`] where `f` may return `None`: nothing is
@@ -495,25 +494,25 @@ impl Store {
         now_ms: u64,
         f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
     ) -> anyhow::Result<bool> {
-        self.locked_logged(now_ms, false, f)
+        self.locked_logged(now_ms, None, f)
     }
 
     fn locked_logged(
         &self,
         now_ms: u64,
-        poll: bool,
+        poll: Option<AdmitConfig>,
         f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
     ) -> anyhow::Result<bool> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        let loaded = poll.then(|| state.clone());
+        let loaded = poll.map(|cfg| (state.clone(), cfg.seen_window_ms()));
         state.budget = state.live_budget(now_ms);
         let Some(records) = f(&mut state)? else {
             return Ok(false);
         };
-        if let Some(loaded) = loaded
+        if let Some((loaded, seen_window_ms)) = loaded
             && records.is_empty()
-            && !state.needs_save(&loaded)
+            && !state.needs_save(&loaded, seen_window_ms)
         {
             return Ok(false);
         }
@@ -695,6 +694,7 @@ mod tests {
         (dir, store, state)
     }
 
+    /// Every muzzle, group and scope lives.
     struct AllAlive;
     impl crate::admit::Liveness for AllAlive {
         fn alive(&self, _: u32, _: u64) -> bool {
@@ -711,22 +711,34 @@ mod tests {
     /// One waiter's poll at `now`, all processes alive. Whether it wrote,
     /// as told by the return value and by the file itself.
     fn poll_at(store: &Store, now: u64) -> bool {
+        poll_with(store, now, AdmitConfig::default(), &AllAlive).0
+    }
+
+    /// [`poll_at`] with these thresholds and processes, and its run lines.
+    fn poll_with(
+        store: &Store,
+        now: u64,
+        cfg: AdmitConfig,
+        live: &impl crate::admit::Liveness,
+    ) -> (bool, Vec<RunRecord>) {
         use std::os::unix::fs::MetadataExt;
         let stamp = || {
             let m = fs::metadata(store.state_path()).unwrap();
             (m.ino(), m.mtime(), m.mtime_nsec())
         };
         let (bytes, before) = (fs::read(store.state_path()).unwrap(), stamp());
+        let mut records = Vec::new();
         let wrote = store
-            .poll_logged_if(now, |s| {
-                let out = crate::admit::admit(std::mem::take(s), now, &AllAlive);
+            .poll_logged_if(now, cfg, |s| {
+                let out = crate::admit::admit_with(std::mem::take(s), now, live, cfg);
                 *s = out.state;
+                records = out.records.clone();
                 Ok(Some(out.records))
             })
             .unwrap();
         assert_eq!(wrote, fs::read(store.state_path()).unwrap() != bytes);
         assert_eq!(wrote, stamp() != before);
-        wrote
+        (wrote, records)
     }
 
     /// fix-queue-poll: polls that change nothing leave the file alone until
@@ -745,6 +757,40 @@ mod tests {
         assert!(poll_at(&store, 5_000));
         assert_eq!(store.read().unwrap().holders[0].seen_ms, Some(5_000));
         assert!(!poll_at(&store, 5_250));
+    }
+
+    /// The holder's muzzle (pid 1) is dead, its group and the waiter live.
+    struct MuzzleDead;
+    impl crate::admit::Liveness for MuzzleDead {
+        fn alive(&self, pid: u32, _: u64) -> bool {
+            pid != 1
+        }
+        fn group_alive(&self, _: u32) -> bool {
+            true
+        }
+        fn scope_alive(&self, _: &str, _: Option<&ScopeProbe>) -> bool {
+            true
+        }
+    }
+
+    /// A dead muzzle's TTL runs from the stored sighting, so with a short
+    /// TTL each healthy one is stored: a job seen healthy 250 ms ago must
+    /// not be released as an orphan a second old.
+    #[test]
+    fn a_short_ttl_counts_from_the_last_healthy_poll() {
+        let cfg = AdmitConfig {
+            orphan_idle_s: 0,
+            orphan_ttl: 1,
+        };
+        let (_dir, store, _) = polled();
+        assert!(poll_with(&store, 10_750, cfg, &AllAlive).0);
+        assert_eq!(store.read().unwrap().holders[0].seen_ms, Some(10_750));
+        assert_eq!(poll_with(&store, 11_000, cfg, &MuzzleDead).1, []);
+        let s = store.read().unwrap();
+        assert_eq!(s.holders[0].orphan_since_ms, Some(10_750));
+        assert_eq!(poll_with(&store, 11_749, cfg, &MuzzleDead).1, []);
+        let (_, records) = poll_with(&store, 11_750, cfg, &MuzzleDead);
+        assert_eq!(records[0].killed, Some(Killed::OrphanTtl));
     }
 
     /// One holder's fresh beat must not hide that another's is stale.
@@ -798,7 +844,7 @@ mod tests {
             let (_dir, store, before) = polled();
             let mut want = None;
             store
-                .poll_logged(10_100, |s| {
+                .poll_logged(10_100, AdmitConfig::default(), |s| {
                     s.holders[0].seen_ms = Some(10_100);
                     change(s);
                     want = Some(s.clone());
@@ -817,7 +863,7 @@ mod tests {
     fn a_poll_with_a_run_line_always_saves() {
         let (dir, store, _) = polled();
         store
-            .poll_logged(10_100, |_| Ok(((), vec![record()])))
+            .poll_logged(10_100, AdmitConfig::default(), |_| Ok(((), vec![record()])))
             .unwrap();
         assert_eq!(store.read().unwrap().updated_ms, 10_100);
         let log = fs::read_to_string(dir.path().join("runs.jsonl")).unwrap();

@@ -73,7 +73,7 @@ impl Job<'_> {
     /// writes nothing. A failed write counts as held; the next tick retries.
     fn keeper_tick(&self) -> bool {
         let mut held = true;
-        let r = self.store.poll_logged_if(now_ms(), |s| {
+        let r = self.store.poll_logged_if(now_ms(), self.orphan, |s| {
             if s.holder_mut(self.ticket).is_none() {
                 held = false;
                 return Ok(None);

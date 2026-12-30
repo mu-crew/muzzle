@@ -41,7 +41,7 @@ const PROGRESS: Duration = Duration::from_secs(30);
 /// holder's `seen_ms`, so a run whose muzzle is SIGKILLed with its job ends
 /// within this of the truth when no waiter was polling. One locked, fsynced
 /// state write per running job per period; all waiters together add one a
-/// second (`state::SEEN_FRESH_MS`).
+/// second (`AdmitConfig::seen_window_ms`; more with an `orphan_ttl` under 4 s).
 const HEARTBEAT: Duration = Duration::from_secs(2);
 /// D18: SIGTERM, then SIGKILL this much later.
 const KILL_GRACE: Duration = Duration::from_secs(10);

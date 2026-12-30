@@ -4,7 +4,7 @@
 
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use muzzle::state::{Budget, State, Store};
@@ -73,8 +73,8 @@ impl Env {
     }
 
     /// `muzzle run --slots SLOTS -- JOB…` leading its own group (D16).
-    fn run(&self, slots: u32, job: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_muzzle"))
+    fn run(&self, slots: u32, job: &[&str]) -> Run {
+        let child = Command::new(env!("CARGO_BIN_EXE_muzzle"))
             .args(["run", "--slots", &slots.to_string(), "--"])
             .args(job)
             .env("XDG_STATE_HOME", self.path("state"))
@@ -91,26 +91,27 @@ impl Env {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .unwrap()
+            .unwrap();
+        Run { child, gone: false }
     }
 
     /// Every slot held by a job that has exec'd.
-    fn hog(&self) -> Child {
-        let child = self.run(BUDGET, &["sleep", "300"]);
-        let pid = child.id() as i32;
+    fn hog(&self) -> Run {
+        let hog = self.run(BUDGET, &["sleep", "300"]);
+        let pid = hog.pid();
         assert!(eventually(20, || {
             self.state().holders.len() == 1
                 && muzzle::proc::group_members(pid).is_ok_and(|m| m.iter().any(|&p| p != pid))
         }));
         // Past the forked muzzle or `systemd-run` that execs the job.
         std::thread::sleep(Duration::from_millis(500));
-        child
+        hog
     }
 
-    fn queue(&self, n: usize) -> Vec<Child> {
-        let children: Vec<Child> = (0..n).map(|_| self.run(1, &["true"])).collect();
+    fn queue(&self, n: usize) -> Vec<Run> {
+        let runs: Vec<Run> = (0..n).map(|_| self.run(1, &["true"])).collect();
         assert!(eventually(30, || self.state().waiters.len() == n));
-        children
+        runs
     }
 
     /// How often `state.json` is replaced in `secs`: every save stamps
@@ -152,11 +153,51 @@ fn kill(pid: i32, sig: i32) {
     unsafe { libc::kill(pid, sig) };
 }
 
-/// Ends the runs a test no longer needs, each with its group.
-fn end(children: Vec<Child>) {
-    for mut c in children {
-        kill(-(c.id() as i32), libc::SIGKILL);
-        c.wait().unwrap();
+/// A spawned `muzzle run` and its group. Dropping it kills both, so a failed
+/// assertion leaves no job running behind it.
+struct Run {
+    child: Child,
+    /// Reaped with its group empty: the pid may be another's by now.
+    gone: bool,
+}
+
+impl Run {
+    fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+
+    fn kill_group(&self) {
+        if !self.gone {
+            kill(-self.pid(), libc::SIGKILL);
+        }
+    }
+
+    fn try_wait(&mut self) -> Option<ExitStatus> {
+        let status = self.child.try_wait().unwrap()?;
+        // SAFETY: plain syscall; signal 0 only asks whether the group exists.
+        let empty = unsafe { libc::kill(-self.pid(), 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        self.gone |= empty;
+        Some(status)
+    }
+
+    /// Fails the test, rather than hanging it, on a run that never ends.
+    fn wait(&mut self) -> ExitStatus {
+        let mut status = None;
+        let ended = eventually(60, || {
+            status = self.try_wait();
+            status.is_some()
+        });
+        assert!(ended, "run {} still going after 60 s", self.pid());
+        status.unwrap()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.kill_group();
+        // Can't hang: the child is SIGKILLed or already reaped.
+        let _ = self.child.wait();
     }
 }
 
@@ -166,8 +207,8 @@ fn end(children: Vec<Child>) {
 #[test]
 fn waiters_that_change_nothing_write_about_once_a_second() {
     let env = Env::new();
-    let hog = env.hog();
-    let waiters = env.queue(20);
+    let _hog = env.hog();
+    let _waiters = env.queue(20);
     let seen = env.state().holders[0].seen_ms.unwrap();
     let n = env.writes(4);
     assert!(n <= 8, "{n} writes in 4 s");
@@ -175,8 +216,6 @@ fn waiters_that_change_nothing_write_about_once_a_second() {
         env.state().holders[0].seen_ms.unwrap() > seen,
         "the sighting still moves"
     );
-    end(waiters);
-    end(vec![hog]);
 }
 
 /// The muzzle dies and its job lives on: the poll that sees it stores the
@@ -187,8 +226,8 @@ fn an_orphaned_claim_is_recorded_sampled_and_reaped() {
     let env = Env::new();
     let mut hog = env.hog();
     let mut waiters = env.queue(10);
-    kill(hog.id() as i32, libc::SIGKILL);
-    hog.wait().unwrap();
+    kill(hog.pid(), libc::SIGKILL);
+    hog.wait();
     assert!(eventually(10, || {
         let h = &env.state().holders[0];
         h.orphan_since_ms.is_some() && h.orphan_procs.is_some()
@@ -201,9 +240,9 @@ fn an_orphaned_claim_is_recorded_sampled_and_reaped() {
     let s = env.state();
     assert!(s.holders[0].orphan_sample_ms.unwrap() > sampled);
     assert_eq!((s.holders.len(), s.waiters.len()), (1, 10));
-    kill(-(hog.id() as i32), libc::SIGKILL);
+    hog.kill_group();
     for w in &mut waiters {
-        assert!(w.wait().unwrap().success());
+        assert!(w.wait().success());
     }
     let s = env.state();
     assert!(s.holders.is_empty() && s.waiters.is_empty(), "{s:?}");
@@ -221,13 +260,14 @@ fn an_orphaned_claim_is_recorded_sampled_and_reaped() {
 fn a_keeper_alone_writes_about_once_a_second() {
     let env = Env::new();
     let mut top = env.run(BUDGET, &["sh", "-c", "sleep 300 & exit 0"]);
-    assert!(top.wait().unwrap().success());
+    assert!(top.wait().success());
     let h = env.state().holders[0].clone();
     assert!(h.kept);
     let n = env.writes(4);
     assert!(n <= 7, "{n} writes in 4 s");
     assert!(env.state().holders[0].seen_ms > h.seen_ms);
-    kill(-(h.pgid.unwrap() as i32), libc::SIGKILL);
+    assert_eq!(h.pgid, Some(top.pid() as u32));
+    top.kill_group();
     assert!(eventually(10, || env.state().holders.is_empty()));
 }
 
@@ -239,45 +279,42 @@ fn fifty_waiters_drain_with_no_stuck_slots() {
     const N: usize = 50;
     let env = Env::new();
     let mut hog = env.hog();
-    let mut waiters: Vec<Child> = (0..N)
+    let mut waiters: Vec<Run> = (0..N)
         .map(|i| env.run(i as u32 % BUDGET + 1, &["sleep", "0.02"]))
         .collect();
     assert!(eventually(30, || env.state().waiters.len() == N));
     for (i, w) in waiters.iter().enumerate() {
         match i % 10 {
-            3 => kill(w.id() as i32, libc::SIGKILL),
-            7 => kill(w.id() as i32, libc::SIGTERM),
+            3 => kill(w.pid(), libc::SIGKILL),
+            7 => kill(w.pid(), libc::SIGTERM),
             _ => {}
         }
     }
     // Reaped here, so none is a zombie; each leaves the stored queue.
     for (i, w) in waiters.iter_mut().enumerate() {
         match i % 10 {
-            3 => assert!(!w.wait().unwrap().success()),
-            7 => assert_eq!(w.wait().unwrap().code(), Some(128 + libc::SIGTERM)),
+            3 => assert!(!w.wait().success()),
+            7 => assert_eq!(w.wait().code(), Some(128 + libc::SIGTERM)),
             _ => {}
         }
     }
     assert!(eventually(10, || env.state().waiters.len() == N - 10));
-    kill(-(hog.id() as i32), libc::SIGKILL);
-    hog.wait().unwrap();
+    hog.kill_group();
+    hog.wait();
 
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut left: Vec<usize> = (0..N).filter(|i| !matches!(i % 10, 3 | 7)).collect();
     while !left.is_empty() {
         let s = env.state();
         assert!(s.held() <= BUDGET, "{s:?}");
-        left.retain(|&i| match waiters[i].try_wait().unwrap() {
+        left.retain(|&i| match waiters[i].try_wait() {
             Some(status) => {
                 assert!(status.success(), "run {i}: {status}");
                 false
             }
             None => true,
         });
-        if Instant::now() > deadline {
-            end(waiters);
-            panic!("stuck: {left:?}, {s:?}");
-        }
+        assert!(Instant::now() < deadline, "stuck: {left:?}, {s:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
     let s = env.state();

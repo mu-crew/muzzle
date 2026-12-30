@@ -64,6 +64,37 @@ impl Default for AdmitConfig {
     }
 }
 
+/// Longest a poll leaves a stored `seen_ms` or CPU snapshot standing. Each
+/// new one changes `state.json`, so without a window every waiter's 250 ms
+/// poll would rewrite and fsync it. For `seen_ms`, half of `run::HEARTBEAT`,
+/// so a pruned holder's run end is no less exact with waiters than without.
+const POLL_WINDOW_MS: u64 = 1_000;
+
+/// [`POLL_WINDOW_MS`], but at most a quarter of the G1 threshold (seconds)
+/// that is measured from the stored value, so a stale one can't use the
+/// threshold up. At 2 s or less, where that is only a poll or two, it is 0:
+/// every poll stores. A disabled threshold (`0`) sets no bound.
+fn poll_window_ms(threshold_s: u64) -> u64 {
+    match threshold_s {
+        0 => POLL_WINDOW_MS,
+        1..=2 => 0,
+        s => POLL_WINDOW_MS.min(s.saturating_mul(1000) / 4),
+    }
+}
+
+impl AdmitConfig {
+    /// How long an orphan's CPU snapshot stands before the next one.
+    fn sample_window_ms(&self) -> u64 {
+        poll_window_ms(self.orphan_idle_s)
+    }
+
+    /// How far a poll lets the stored `seen_ms` fall behind before it writes
+    /// the file for that alone. A dead muzzle's TTL clock starts there.
+    pub fn seen_window_ms(&self) -> u64 {
+        poll_window_ms(self.orphan_ttl)
+    }
+}
+
 /// G1: a keeper holds the entry, or muzzle itself died and only its
 /// group or scope remains. A healthy foreground holder is never orphaned.
 pub fn is_orphaned(h: &Holder, live: &impl Liveness) -> bool {
@@ -72,11 +103,6 @@ pub fn is_orphaned(h: &Holder, live: &impl Liveness) -> bool {
 
 /// Most members one snapshot keeps, so `state.json` stays small.
 const MAX_ORPHAN_PROCS: usize = 64;
-
-/// How long a stored CPU snapshot stands before the next one. Each snapshot
-/// changes `state.json`, so without this every waiter's 250 ms poll behind
-/// an orphan would rewrite and fsync it.
-const ORPHAN_SAMPLE_MS: u64 = 1_000;
 
 /// G1 for one orphaned holder: advances its clocks and snapshot, and says
 /// whether to prune it. Frees the claim only; nothing is signalled.
@@ -103,7 +129,7 @@ fn orphan_check(
     // is only ever decided on CPU read in this very pass.
     let fresh = h.orphan_procs.is_some()
         && h.orphan_sample_ms
-            .is_some_and(|t| now_ms.saturating_sub(t) < ORPHAN_SAMPLE_MS);
+            .is_some_and(|t| now_ms.saturating_sub(t) < cfg.sample_window_ms());
     if fresh && !idle_due(h) {
         return None;
     }
@@ -292,8 +318,8 @@ fn into_holder(w: Waiter, now_ms: u64, budget: u32) -> Holder {
 /// (`seen_ms`), never after this prune (ran_s_lag_followup: smoke_final
 /// recorded 75 s for a 20 s job when the end was the prune). The true end
 /// lies between the two, so ran_s is short by at most the gap between
-/// stored sightings: `state::SEEN_FRESH_MS` plus one poll (1.25 s) while
-/// anyone waits, else the owner's heartbeat (`run::HEARTBEAT`).
+/// stored sightings: [`AdmitConfig::seen_window_ms`] plus one poll (at most
+/// 1.25 s) while anyone waits, else the owner's heartbeat (`run::HEARTBEAT`).
 /// A muzzle SIGKILLed with its job left running has no heartbeat, so with
 /// no waiter either the gap runs to the prune. A state file from before `seen_ms` ends at the prune, as before.
 ///
@@ -1011,6 +1037,47 @@ mod tests {
         assert_eq!(s.holders[0].orphan_sample_ms, Some(2_000));
         assert_eq!(s.holders[0].orphan_active_ms, Some(2_000));
         assert_eq!(s.holders[0].orphan_procs, Some(vec![pc(7, 20_000_000)]));
+    }
+
+    #[test]
+    fn g1_poll_windows_shrink_with_their_threshold() {
+        let windows = [0, 1, 2, 3, 4, 600, u64::MAX].map(|s| {
+            let idle = AdmitConfig {
+                orphan_idle_s: s,
+                orphan_ttl: 0,
+            };
+            let ttl = AdmitConfig {
+                orphan_idle_s: 0,
+                orphan_ttl: s,
+            };
+            assert_eq!(
+                (idle.seen_window_ms(), ttl.sample_window_ms()),
+                (1000, 1000)
+            );
+            assert_eq!(idle.sample_window_ms(), ttl.seen_window_ms());
+            idle.sample_window_ms()
+        });
+        assert_eq!(windows, [1000, 0, 0, 750, 1000, 1000, 1000]);
+    }
+
+    #[test]
+    fn g1_a_short_idle_limit_sees_a_short_lived_worker() {
+        let cfg = AdmitConfig {
+            orphan_idle_s: 1,
+            orphan_ttl: 0,
+        };
+        let (s, mut live) = orphan(vec![pc(7, 0)]);
+        let s = admit_with(s, 1_000, &live, cfg).state;
+        // A worker alive at the 1.25 s poll only: that poll must see it.
+        set_cpu(&mut live, &s, vec![pc(7, 0), pc(9, 1)]);
+        let s = admit_with(s, 1_250, &live, cfg).state;
+        assert_eq!(s.holders[0].orphan_sample_ms, Some(1_250));
+        assert_eq!(s.holders[0].orphan_active_ms, Some(1_250));
+        set_cpu(&mut live, &s, vec![pc(7, 0)]);
+        let s = admit_with(s, 2_000, &live, cfg).state;
+        assert_eq!(s.holders.len(), 1, "active 750 ms ago");
+        let out = admit_with(s, 2_250, &live, cfg);
+        assert_eq!(out.records[0].killed, Some(Killed::OrphanIdle));
     }
 
     #[test]

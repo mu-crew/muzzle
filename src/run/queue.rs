@@ -60,7 +60,7 @@ impl Queue<'_> {
         let mut refused = None;
         // f-append-wedge, f-dup-prune-line: the pruned holders' lines are
         // appended after the save, and a failed append only warns.
-        let poll = self.store.poll_logged(now_ms(), |s| {
+        let poll = self.store.poll_logged(now_ms(), self.cfg, |s| {
             // Read under the lock: an admission's `run_start_ms` then never
             // precedes the release that freed its slots, and `--report`'s
             // `admitted_ms` can be compared with another run's `released_ms`.
