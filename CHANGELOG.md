@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+Fixed:
+
+- **Slow queue with many waiters:** a waiter's (and a keeper's) 250 ms poll rewrites and fsyncs `state.json` only when it changed something, or when a holder's `seen_ms` is 1 s old. Every poll used to write under the lock, so with 50 waiters each lock wait and each slot handoff took seconds. An orphaned claim's CPU is sampled at most once a second for the same reason; an idle release still takes a fresh sample first. A run whose muzzle was killed can now be recorded up to 1.25 s short while others wait (was 250 ms).
+
 ## 0.5.4
 
 Added:

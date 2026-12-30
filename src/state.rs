@@ -2,9 +2,12 @@
 //! read-modify-write under an exclusive lock on `state.lock`.
 //!
 //! Every change is one short [`Store::update`]: lock, read, mutate, write to
-//! a temp file, rename, unlock. The lock is `std::fs::File::lock` (flock on
-//! Unix), so it is released by the kernel when a holder is SIGKILLed and no
-//! stale lock file can wedge the queue.
+//! a temp file, rename, unlock. A queue poll that changed nothing skips the
+//! write ([`Store::poll_logged`]).
+//!
+//! The lock is `std::fs::File::lock` (flock on Unix), so it is released by
+//! the kernel when a holder is SIGKILLed and no stale lock file can wedge
+//! the queue.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -22,6 +25,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// D17a: stored budget values are cleared once the file has been idle (no
 /// holders, no waiters) for longer than this.
 pub const BUDGET_TTL_MS: u64 = 60 * 60 * 1000;
+
+/// How far a poll lets the stored `seen_ms` fall behind before it writes the
+/// file for that alone. Half of `run::HEARTBEAT`, so a pruned holder's run
+/// end is no less exact with waiters than without.
+const SEEN_FRESH_MS: u64 = 1_000;
 
 /// The whole of `state.json`. Times are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -336,6 +344,25 @@ impl State {
             && now_ms.saturating_sub(self.updated_ms) > BUDGET_TTL_MS;
         if expired { None } else { self.budget }
     }
+
+    /// Whether a poll that turned `loaded` into `self` must save it: on any
+    /// change but a `seen_ms` less than [`SEEN_FRESH_MS`] ahead of the stored
+    /// one. All else counts, new fields included, so a transition can't be
+    /// skipped by leaving it off a list. A `seen_ms` going back (a stepped
+    /// clock) is saved too, or it would stay in the future.
+    fn needs_save(&self, loaded: &State) -> bool {
+        let mut new = self.clone();
+        for (h, was) in new.holders.iter_mut().zip(&loaded.holders) {
+            if let (Some(now), Some(then)) = (h.seen_ms, was.seen_ms)
+                && now
+                    .checked_sub(then)
+                    .is_some_and(|behind| behind < SEEN_FRESH_MS)
+            {
+                h.seen_ms = was.seen_ms;
+            }
+        }
+        new != *loaded
+    }
 }
 
 /// The state directory and its two files.
@@ -431,6 +458,35 @@ impl Store {
         Ok(out.expect("f ran and returned Some"))
     }
 
+    /// [`Store::update_logged`] for a queue poll, which mostly finds nothing
+    /// to do: the file is written only if a run ended or
+    /// [`State::needs_save`] says so. When every poll wrote, 50 waiters
+    /// asked for 200 fsyncs a second under the one lock, more than the disk
+    /// gives, and each lock wait took seconds.
+    pub fn poll_logged<T>(
+        &self,
+        now_ms: u64,
+        f: impl FnOnce(&mut State) -> anyhow::Result<(T, Vec<RunRecord>)>,
+    ) -> anyhow::Result<T> {
+        let mut out = None;
+        self.poll_logged_if(now_ms, |s| {
+            let (t, records) = f(s)?;
+            out = Some(t);
+            Ok(Some(records))
+        })?;
+        Ok(out.expect("f ran and returned Some"))
+    }
+
+    /// [`Store::poll_logged`] where `f` may return `None`, as in
+    /// [`Store::update_logged_if`]. Returns whether the file was written.
+    pub fn poll_logged_if(
+        &self,
+        now_ms: u64,
+        f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
+    ) -> anyhow::Result<bool> {
+        self.locked_logged(now_ms, true, f)
+    }
+
     /// [`Store::update_logged`] where `f` may return `None`: nothing is
     /// written, not even `updated_ms` (G1: a keeper whose ticket is gone
     /// must not touch `state.json`).
@@ -439,12 +495,28 @@ impl Store {
         now_ms: u64,
         f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
     ) -> anyhow::Result<bool> {
+        self.locked_logged(now_ms, false, f)
+    }
+
+    fn locked_logged(
+        &self,
+        now_ms: u64,
+        poll: bool,
+        f: impl FnOnce(&mut State) -> anyhow::Result<Option<Vec<RunRecord>>>,
+    ) -> anyhow::Result<bool> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        let loaded = poll.then(|| state.clone());
         state.budget = state.live_budget(now_ms);
         let Some(records) = f(&mut state)? else {
             return Ok(false);
         };
+        if let Some(loaded) = loaded
+            && records.is_empty()
+            && !state.needs_save(&loaded)
+        {
+            return Ok(false);
+        }
         state.updated_ms = now_ms;
         self.save(&state)?;
         if let Err(e) = crate::runlog::append(&self.dir, &records, now_ms) {
@@ -600,6 +672,154 @@ mod tests {
         store
             .update_logged(1, |_| Ok(((), vec![record()])))
             .unwrap();
+        let log = fs::read_to_string(dir.path().join("runs.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1);
+    }
+
+    /// A store holding one admitted holder last seen at 10 s and one
+    /// waiter, and that state as stored.
+    fn polled() -> (tempfile::TempDir, Store, State) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .update(10_000, |s| {
+                s.resolve_budget(READING, None);
+                s.enqueue(1, 1, Some(1), claim(14), 10_000);
+                *s = crate::admit::admit(std::mem::take(s), 10_000, &AllAlive).state;
+                s.enqueue(2, 2, Some(2), claim(1), 10_000);
+                Ok(())
+            })
+            .unwrap();
+        let state = store.read().unwrap();
+        assert_eq!((state.holders.len(), state.waiters.len()), (1, 1));
+        (dir, store, state)
+    }
+
+    struct AllAlive;
+    impl crate::admit::Liveness for AllAlive {
+        fn alive(&self, _: u32, _: u64) -> bool {
+            true
+        }
+        fn group_alive(&self, _: u32) -> bool {
+            true
+        }
+        fn scope_alive(&self, _: &str, _: Option<&ScopeProbe>) -> bool {
+            true
+        }
+    }
+
+    /// One waiter's poll at `now`, all processes alive. Whether it wrote,
+    /// as told by the return value and by the file itself.
+    fn poll_at(store: &Store, now: u64) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let stamp = || {
+            let m = fs::metadata(store.state_path()).unwrap();
+            (m.ino(), m.mtime(), m.mtime_nsec())
+        };
+        let (bytes, before) = (fs::read(store.state_path()).unwrap(), stamp());
+        let wrote = store
+            .poll_logged_if(now, |s| {
+                let out = crate::admit::admit(std::mem::take(s), now, &AllAlive);
+                *s = out.state;
+                Ok(Some(out.records))
+            })
+            .unwrap();
+        assert_eq!(wrote, fs::read(store.state_path()).unwrap() != bytes);
+        assert_eq!(wrote, stamp() != before);
+        wrote
+    }
+
+    /// fix-queue-poll: polls that change nothing leave the file alone until
+    /// `seen_ms` is a second old, whoever polls.
+    #[test]
+    fn an_unchanged_poll_writes_once_per_heartbeat_window() {
+        let (_dir, store, _) = polled();
+        let wrote: Vec<u64> = (10_000..=13_000)
+            .step_by(50)
+            .filter(|&now| poll_at(&store, now))
+            .collect();
+        assert_eq!(wrote, [11_000, 12_000, 13_000]);
+        let s = store.read().unwrap();
+        assert_eq!((s.holders[0].seen_ms, s.updated_ms), (Some(13_000), 13_000));
+        // The clock steps back: stored at once, not once it catches up.
+        assert!(poll_at(&store, 5_000));
+        assert_eq!(store.read().unwrap().holders[0].seen_ms, Some(5_000));
+        assert!(!poll_at(&store, 5_250));
+    }
+
+    /// One holder's fresh beat must not hide that another's is stale.
+    #[test]
+    fn each_holders_sighting_is_kept_fresh() {
+        let (_dir, store, _) = polled();
+        store
+            .update(10_900, |s| {
+                let mut h = s.holders[0].clone();
+                h.ticket = 9;
+                h.seen_ms = Some(10_900);
+                s.holders.push(h);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!poll_at(&store, 10_950));
+        assert!(poll_at(&store, 11_000));
+    }
+
+    /// Every real transition is saved by the poll that makes it, however
+    /// fresh the file is.
+    #[test]
+    fn a_poll_saves_every_transition_at_once() {
+        type Change = fn(&mut State);
+        let changes: [(&str, Change); 15] = [
+            ("enqueue", |s| {
+                s.enqueue(3, 3, None, claim(1), 10_100);
+            }),
+            ("a waiter reaped or gone", |s| s.waiters.clear()),
+            ("release", |s| s.holders.clear()),
+            ("admit", |s| {
+                s.budget.as_mut().unwrap().budget = 15;
+                *s = crate::admit::admit(std::mem::take(s), 10_100, &AllAlive).state;
+                assert_eq!(s.holders.len(), 2);
+            }),
+            ("budget", |s| s.budget.as_mut().unwrap().budget = 3),
+            ("admission stamp", |s| s.holders[0].admit_held = Some(0)),
+            ("group", |s| s.holders[0].pgid = Some(7)),
+            ("keeper", |s| s.holders[0].kept = true),
+            ("orphaned", |s| s.holders[0].orphan_since_ms = Some(10_100)),
+            ("active", |s| s.holders[0].orphan_active_ms = Some(10_100)),
+            ("sampled", |s| s.holders[0].orphan_sample_ms = Some(10_100)),
+            ("snapshot", |s| s.holders[0].orphan_procs = Some(vec![])),
+            ("sighting dropped", |s| s.holders[0].seen_ms = None),
+            ("holder swapped", |s| s.holders[0].ticket = 77),
+            ("nothing but a stale sighting", |s| {
+                s.holders[0].seen_ms = Some(11_000);
+            }),
+        ];
+        for (what, change) in changes {
+            let (_dir, store, before) = polled();
+            let mut want = None;
+            store
+                .poll_logged(10_100, |s| {
+                    s.holders[0].seen_ms = Some(10_100);
+                    change(s);
+                    want = Some(s.clone());
+                    Ok(((), vec![]))
+                })
+                .unwrap();
+            let mut want = want.unwrap();
+            want.updated_ms = 10_100;
+            assert_ne!(want, before, "{what}");
+            assert_eq!(store.read().unwrap(), want, "{what}");
+        }
+    }
+
+    /// A run line is never appended without its pass being saved.
+    #[test]
+    fn a_poll_with_a_run_line_always_saves() {
+        let (dir, store, _) = polled();
+        store
+            .poll_logged(10_100, |_| Ok(((), vec![record()])))
+            .unwrap();
+        assert_eq!(store.read().unwrap().updated_ms, 10_100);
         let log = fs::read_to_string(dir.path().join("runs.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1);
     }

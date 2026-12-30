@@ -49,7 +49,8 @@ pub(super) enum Poll {
 
 impl Queue<'_> {
     /// One locked `admit` pass: prune, admit, append any `killed: "holder"`
-    /// lines, and report where this ticket stands.
+    /// lines, and report where this ticket stands. `state.json` is written
+    /// only when the pass changed it ([`Store::poll_logged`]).
     ///
     /// `first` is the t=0 pass, where G2 warns about and may refuse on the
     /// caller's own claims.
@@ -59,7 +60,7 @@ impl Queue<'_> {
         let mut refused = None;
         // f-append-wedge, f-dup-prune-line: the pruned holders' lines are
         // appended after the save, and a failed append only warns.
-        let poll = self.store.update_logged(now_ms(), |s| {
+        let poll = self.store.poll_logged(now_ms(), |s| {
             // Read under the lock: an admission's `run_start_ms` then never
             // precedes the release that freed its slots, and `--report`'s
             // `admitted_ms` can be compared with another run's `released_ms`.

@@ -73,6 +73,11 @@ pub fn is_orphaned(h: &Holder, live: &impl Liveness) -> bool {
 /// Most members one snapshot keeps, so `state.json` stays small.
 const MAX_ORPHAN_PROCS: usize = 64;
 
+/// How long a stored CPU snapshot stands before the next one. Each snapshot
+/// changes `state.json`, so without this every waiter's 250 ms poll behind
+/// an orphan would rewrite and fsync it.
+const ORPHAN_SAMPLE_MS: u64 = 1_000;
+
 /// G1 for one orphaned holder: advances its clocks and snapshot, and says
 /// whether to prune it. Frees the claim only; nothing is signalled.
 fn orphan_check(
@@ -88,6 +93,19 @@ fn orphan_check(
     });
     if cfg.orphan_ttl > 0 && now_ms.saturating_sub(since) >= cfg.orphan_ttl.saturating_mul(1000) {
         return Some(Killed::OrphanTtl);
+    }
+    let idle_due = |h: &Holder| {
+        cfg.orphan_idle_s > 0
+            && now_ms.saturating_sub(h.orphan_active_ms.unwrap_or(now_ms))
+                >= cfg.orphan_idle_s.saturating_mul(1000)
+    };
+    // A fresh snapshot stands, except when it would release the claim: that
+    // is only ever decided on CPU read in this very pass.
+    let fresh = h.orphan_procs.is_some()
+        && h.orphan_sample_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < ORPHAN_SAMPLE_MS);
+    if fresh && !idle_due(h) {
+        return None;
     }
     // No pgid or unreadable CPU: idle release can't fire, only the TTL.
     // An empty sample means no host member (a scope-only claim, D16a): the
@@ -126,10 +144,7 @@ fn orphan_check(
         }
         _ => first(h, cur),
     }
-    let active = h.orphan_active_ms.unwrap_or(now_ms);
-    (cfg.orphan_idle_s > 0
-        && now_ms.saturating_sub(active) >= cfg.orphan_idle_s.saturating_mul(1000))
-    .then_some(Killed::OrphanIdle)
+    idle_due(h).then_some(Killed::OrphanIdle)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -277,10 +292,10 @@ fn into_holder(w: Waiter, now_ms: u64, budget: u32) -> Holder {
 /// (`seen_ms`), never after this prune (ran_s_lag_followup: smoke_final
 /// recorded 75 s for a 20 s job when the end was the prune). The true end
 /// lies between the two, so ran_s is short by at most the gap between
-/// sightings: one poll (250 ms) while anyone waits, else the owner's
-/// heartbeat (`run::HEARTBEAT`). A muzzle SIGKILLed with its job left
-/// running has no heartbeat, so with no waiter either the gap runs to the
-/// prune. A state file from before `seen_ms` ends at the prune, as before.
+/// stored sightings: `state::SEEN_FRESH_MS` plus one poll (1.25 s) while
+/// anyone waits, else the owner's heartbeat (`run::HEARTBEAT`).
+/// A muzzle SIGKILLed with its job left running has no heartbeat, so with
+/// no waiter either the gap runs to the prune. A state file from before `seen_ms` ends at the prune, as before.
 ///
 /// For `Killed::OrphanIdle` and `Killed::OrphanTtl`, the claim is still
 /// held at the moment G1 prunes it, so the run ends at `now_ms` even if no
@@ -975,6 +990,53 @@ mod tests {
         set_cpu(&mut live, &s, vec![pc(7, 0)]);
         let out = admit(s, 121_000, &live);
         assert_eq!(out.records[0].killed, Some(Killed::OrphanIdle));
+    }
+
+    #[test]
+    fn g1_cpu_is_sampled_at_most_once_a_second() {
+        let (s, mut live) = orphan(vec![pc(7, 0)]);
+        let s = admit(s, 1_000, &live).state;
+        // Polls inside the second change nothing but `seen_ms`, however
+        // busy the group is, so they give the store nothing to save.
+        for now in [1_001, 1_250, 1_999] {
+            set_cpu(&mut live, &s, vec![pc(7, now * 1_000_000), pc(9, 1)]);
+            let mut out = admit(s.clone(), now, &live).state;
+            assert_eq!(out.holders[0].seen_ms, Some(now));
+            out.holders[0].seen_ms = s.holders[0].seen_ms;
+            assert_eq!(out, s, "at {now}");
+        }
+        // The next sample covers the whole gap: nothing in it was lost.
+        set_cpu(&mut live, &s, vec![pc(7, 20_000_000)]);
+        let s = admit(s, 2_000, &live).state;
+        assert_eq!(s.holders[0].orphan_sample_ms, Some(2_000));
+        assert_eq!(s.holders[0].orphan_active_ms, Some(2_000));
+        assert_eq!(s.holders[0].orphan_procs, Some(vec![pc(7, 20_000_000)]));
+    }
+
+    #[test]
+    fn g1_idle_release_never_rests_on_an_old_sample() {
+        // Idle since 1 s, last sampled 100 ms before the 120 s limit; the
+        // group woke up since. The limit's own pass must look again.
+        let (s, mut live) = orphan(vec![pc(7, 5)]);
+        let s = admit(s, 1_000, &live).state;
+        let s = admit(s, 120_900, &live).state;
+        assert_eq!(s.holders[0].orphan_sample_ms, Some(120_900));
+        assert_eq!(s.holders[0].orphan_active_ms, Some(1_000));
+        let still_idle = admit(s.clone(), 121_000, &live);
+        assert_eq!(still_idle.records[0].killed, Some(Killed::OrphanIdle));
+        set_cpu(&mut live, &s, vec![pc(7, 50_000_000)]);
+        let out = admit(s, 121_000, &live);
+        assert_eq!(holder_tickets(&out.state), vec![1]);
+        assert_eq!(out.state.holders[0].orphan_active_ms, Some(121_000));
+    }
+
+    #[test]
+    fn g1_ttl_fires_inside_the_sample_window() {
+        let (mut s, live) = orphan(vec![pc(7, 5)]);
+        s.holders[0].orphan_since_ms = Some(1_000);
+        let s = admit(s, 600_900, &live).state;
+        let out = admit(s, 601_000, &live);
+        assert_eq!(out.records[0].killed, Some(Killed::OrphanTtl));
     }
 
     #[test]
