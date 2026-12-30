@@ -166,9 +166,10 @@ impl Run {
         self.child.id() as i32
     }
 
-    fn kill_group(&self) {
+    fn kill_group(&mut self) {
         if !self.gone {
             kill(-self.pid(), libc::SIGKILL);
+            self.gone = true;
         }
     }
 
