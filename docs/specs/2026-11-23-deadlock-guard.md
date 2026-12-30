@@ -106,6 +106,15 @@ never affected by G1.
      - If `orphan_idle_s > 0` and `now.saturating_sub(orphan_active_ms)
        >= orphan_idle_s * 1000`, prune the holder and append a run record
        with `killed: "orphan-idle"`.
+     - *(Amended 2026-12-30, fix-queue-poll)* A snapshot under 1 s old
+       stands: the pass samples nothing and changes no `orphan_*` field, so
+       a waiter's or keeper's 250 ms poll does not rewrite `state.json`
+       every time. The exception is a pass at which `orphan_idle_s` has run
+       out: it always samples first, so an idle release never rests on an
+       old reading. The TTL is checked on every pass. With a threshold under
+       4 s the window is a quarter of it, and at 2 s or under every pass
+       samples, so a short-lived worker isn't missed. The stored `seen_ms`,
+       where a dead muzzle's TTL starts, follows `orphan_ttl` the same way.
    - If `group_cpu` returns `None` (EPERM, or a container scope with no
      host `pgid` members), idle release does not fire; only the TTL
      backstop applies.
