@@ -164,6 +164,11 @@ pub(super) fn group_members(pgid: Pid) -> io::Result<Vec<Pid>> {
     Ok(members)
 }
 
+/// The NUL-separated environment `pid` was exec'd with.
+pub(super) fn environ(pid: Pid) -> Option<Vec<u8>> {
+    fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
 pub(super) fn logical_cores() -> io::Result<usize> {
     std::thread::available_parallelism().map(usize::from)
 }

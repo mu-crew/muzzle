@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Fixed:
+
+- **`drop --kill` on orphaned claims:** it refused every ordinary kept or dead-muzzle claim, because the holder's pid is then the keeper's or a dead one. Holders now record the job's own processes (`job_procs`, `muzzle`; added `state.json` fields), and claims from an older muzzle are recognised by their live keeper or the job's `MUZZLE_HOLD`. A group that reused the pgid is still refused. When the keeper logs the run's end first, drop says `already released`.
+- **`doctor` is read-only on a corrupt `state.json`:** it reports the corruption and exits 125 instead of moving the file aside and exiting 0.
+- **Self-overlap refusals log capped slots:** the exit-76 run line and `--report` have the slots capped to the budget (D8), not a raw `--slots 999`, which `report` then showed as the rule's setting.
+- **Final scope figures of kept runs:** the keeper records the larger of its last sample and systemd's final CPU and memory peak, also when it never took a sample.
+- **Runs pruned after a month boundary:** the line goes to the archive of the month the run ended in, so `report` for that month finds it.
+- **`bench run --out`** refuses a directory that has its own `state`, `reports`, `runs.jsonl` or other bench output names, unless an earlier bench run made them. Results from a muzzle before this release lack the `.muzzle-bench` marker, so name a new directory or remove them once.
+- **`bench probe --interval 1e30`** and a `bench run --speed` too small for the trace exit 2 instead of panicking.
+
 ## 0.5.5
 
 Added:

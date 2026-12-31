@@ -6,12 +6,12 @@ use anyhow::bail;
 
 use super::job::{Ending, Job};
 use super::report::Measured;
-use super::scope::{Sampler, mb, scope_outcome};
+use super::scope::{Sampler, mb, scope_figures, scope_outcome};
 use super::spawn::{Launches, Target};
 use super::{POLL, ProcLive, now_ms};
 use crate::admit;
 use crate::proc::{self, Pid};
-use crate::state::Killed;
+use crate::state::{Killed, ProcId};
 
 impl Job<'_> {
     /// D16 keeper: fork a detached process that takes over the holder entry
@@ -107,9 +107,16 @@ impl Job<'_> {
             let Some(h) = s.holder_mut(self.ticket) else {
                 return Ok(None);
             };
+            h.muzzle = Some(ProcId {
+                pid: self.me,
+                start: self.my_start,
+            });
             h.pid = kpid;
             h.start = kstart;
             h.kept = true;
+            // G4: the group is still the one muzzle just supervised, so its
+            // members can vouch for it once the keeper is gone.
+            h.job_procs = target.identify();
             // G1: the orphan clock starts at the handoff.
             h.orphan_since_ms = Some(now_ms());
             Ok(Some(Vec::new()))
@@ -155,17 +162,14 @@ impl Job<'_> {
         let (mut cpu_s, mut peak) = (None, None);
         if let Some(s) = &sampler {
             let show = scope_outcome(unit);
-            if let Some(f) = s.last {
-                cpu_s = Some(f.cpu_s.max(show.cpu_s.unwrap_or(0.0)));
-                peak = f.mem_peak_bytes.or(show.peak).map(mb);
-            }
+            (cpu_s, peak) = scope_figures(s.last, &show);
             if show.result == "oom-kill" || s.last.is_some_and(|f| f.oom_kills > 0) {
                 ending.killed = Some(Killed::Oom);
             }
         }
         let m = Measured {
             cpu_s,
-            mem_peak_mb: peak,
+            mem_peak_mb: peak.map(mb),
             procs: Some(launches.count),
         };
         let _ = self.release(ran_s, &ending, m, true);

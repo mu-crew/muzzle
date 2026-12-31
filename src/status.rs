@@ -483,6 +483,8 @@ mod tests {
             orphan_sample_ms: None,
             orphan_procs: None,
             grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
             claim: claim(slots, Class::High, agent),
         }
     }

@@ -32,6 +32,8 @@ pub(super) enum Turn {
     Admitted(Box<Holder>, Budget),
     /// Gave up while queued; exit with this code.
     Gave(u8),
+    /// G2, as [`Poll::Refused`]: exit 76.
+    Refused(u32),
 }
 
 pub(super) enum Poll {
@@ -44,7 +46,8 @@ pub(super) enum Poll {
         msg: String,
     },
     /// G2: blocked by the caller's own orphaned claim; the waiter is gone.
-    Refused,
+    /// Holds the slots it needed, capped to the budget (D8).
+    Refused(u32),
 }
 
 impl Queue<'_> {
@@ -89,9 +92,9 @@ impl Queue<'_> {
                 notes.extend(warning);
                 if let Some(msg) = refusal {
                     s.remove(self.ticket);
-                    records.push(overlap_record(&self.claim, Some(b)));
+                    records.push(overlap_record(&self.claim, b));
                     refused = Some(msg);
-                    return Ok((Poll::Refused, records));
+                    return Ok((Poll::Refused(admit::cap(self.claim.slots, b)), records));
                 }
             }
             if let Some(h) = stamp_admission(s, self.ticket, || proc::loadavg().map(|l| l[0])) {
@@ -165,7 +168,7 @@ impl Queue<'_> {
                     }
                     return Ok(Turn::Admitted(h, budget));
                 }
-                Poll::Refused => return Ok(Turn::Gave(exit::SELF_OVERLAP)),
+                Poll::Refused(slots) => return Ok(Turn::Refused(slots)),
                 Poll::Waiting {
                     position,
                     of,

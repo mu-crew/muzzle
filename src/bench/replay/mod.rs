@@ -16,7 +16,8 @@ pub use trace::{
 };
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,19 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     };
     let light = calls.iter().filter(|c| c.rule == LIGHT).count();
     calls.retain(|c| c.rule != LIGHT);
+    // `try_`: a tiny --speed is finite but its offsets are no Duration, and
+    // `from_secs_f64` panics.
+    let Ok(due) = calls
+        .iter()
+        .map(|c| Duration::try_from_secs_f64(c.t / args.speed))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!(
+            "muzzle: --speed {}: puts a call of this trace at no valid time",
+            args.speed
+        );
+        return Ok(ExitCode::from(crate::exit::USAGE));
+    };
 
     let config = Config::load().map_err(|e| anyhow::anyhow!("{e}"))?;
     let missing: BTreeSet<&str> = calls
@@ -78,14 +92,14 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
         let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
         PathBuf::from(format!("muzzle-bench-{ts}-{mode:?}-{tier:?}").to_lowercase())
     });
-    std::fs::create_dir_all(&out)?;
-    let out = out.canonicalize()?;
-    // A fresh queue and log every time: the bench measures one replay.
-    for stale in ["state", "reports", "runs.jsonl"] {
-        let p = out.join(stale);
-        let _ = std::fs::remove_dir_all(&p).or_else(|_| std::fs::remove_file(&p));
+    if let Some(taken) = foreign_entry(&out)? {
+        eprintln!(
+            "muzzle: --out {}: {taken:?} is already there and not from an earlier bench run (no {MARKER}); \
+             bench run would replace it. Move it away or name another directory",
+            out.display()
+        );
+        return Ok(ExitCode::from(crate::exit::USAGE));
     }
-    std::fs::create_dir_all(out.join("reports"))?;
 
     let real = match tier {
         BenchTier::Synthetic => None,
@@ -112,6 +126,15 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
             Some((real, dir))
         }
     };
+
+    std::fs::create_dir_all(&out)?;
+    let out = out.canonicalize()?;
+    std::fs::write(out.join(MARKER), "")?;
+    // A fresh queue and log every time: the bench measures one replay.
+    for stale in ["state", "reports", "runs.jsonl"] {
+        remove(&out.join(stale))?;
+    }
+    std::fs::create_dir_all(out.join("reports"))?;
 
     let plan = Arc::new(Plan {
         mode,
@@ -148,8 +171,7 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     let t0 = Instant::now();
     let t0_ms = now_ms();
     let mut handles = Vec::new();
-    for (i, call) in calls.iter().cloned().enumerate() {
-        let due = Duration::from_secs_f64(call.t / args.speed);
+    for (i, (call, due)) in calls.iter().cloned().zip(due).enumerate() {
         if let Some(wait) = due.checked_sub(t0.elapsed()) {
             std::thread::sleep(wait);
         }
@@ -203,6 +225,56 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     std::fs::write(out.join("summary.md"), summary(&result))?;
     eprintln!("muzzle: bench: wrote {}", out.join("result.json").display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Left in `--out` by every bench run: the entries it replaces there are an
+/// earlier run's, not the user's.
+const MARKER: &str = ".muzzle-bench";
+
+/// Everything a bench run writes in `--out`, and so replaces or removes.
+const OUTPUTS: [&str; 6] = [
+    "state",
+    "reports",
+    "runs.jsonl",
+    "probe-repo",
+    "result.json",
+    "summary.md",
+];
+
+/// The first of [`OUTPUTS`] already in `out` that no bench run put there.
+fn foreign_entry(out: &Path) -> anyhow::Result<Option<&'static str>> {
+    // Not `exists`: a dangling link would be replaced too, and an
+    // unreadable directory is an error, not an empty one.
+    let there = |name: &str| match out.join(name).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("looking for {name} in {}", out.display())),
+    };
+    if there(MARKER)? {
+        return Ok(None);
+    }
+    for name in OUTPUTS {
+        if there(name)? {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// Removes a file, link or directory tree, if it is there. A leftover would
+/// mix an earlier replay into this one's figures, so failing is an error.
+fn remove(p: &Path) -> anyhow::Result<()> {
+    let removed = match p.symlink_metadata() {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(e) => Err(e),
+    };
+    match removed {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", p.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn now_ms() -> u64 {

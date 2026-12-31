@@ -148,7 +148,7 @@ pub fn check(f: &Facts) -> Report {
         warnings.push(format!("state directory not writable: {e}"));
     }
     if let Err(e) = &f.state_readable {
-        warnings.push(format!("state.json unreadable, every run fails: {e}"));
+        warnings.push(format!("state.json unreadable: {e}"));
     }
     if let Some(e) = &config_error {
         warnings.push(format!("config: {e}"));

@@ -152,6 +152,8 @@ impl Watch {
                 orphan_sample_ms: None,
                 orphan_procs: None,
                 grace: true,
+                job_procs: self.target.identify(),
+                muzzle: None,
                 claim,
             };
             s.holders.push(holder.clone());

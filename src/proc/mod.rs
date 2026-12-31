@@ -43,8 +43,10 @@ pub type Pid = libc::pid_t;
 
 /// An opaque per-process start stamp. Linux: clock ticks since boot
 /// (`/proc/<pid>/stat` field 22). macOS: the kernel's per-boot unique
-/// process id (`p_uniqueid`), not a time. Only ever compared for equality
-/// with a value read on the same host, so the units don't matter.
+/// process id (`p_uniqueid`), not a time. Compared for equality with a value
+/// read on the same host, so the units don't matter. Both only grow within a
+/// boot, so while a recorded process still lives (which proves the same
+/// boot) a smaller stamp than its own means an earlier birth.
 pub type StartTime = u64;
 
 /// What the platform layer reads about one live process.
@@ -136,6 +138,24 @@ pub fn group_cpu(pgid: Pid) -> Option<Vec<crate::state::ProcCpu>> {
         }
     }
     Some(out)
+}
+
+/// `pid` with its start stamp; `None` when it is gone or a zombie.
+pub fn identify(pid: Pid) -> Option<crate::state::ProcId> {
+    start_time(pid).map(|start| crate::state::ProcId {
+        pid: pid as u32,
+        start,
+    })
+}
+
+/// The value of `name` in the environment `pid` was exec'd with. `None`
+/// when unset or unreadable: another user's process, and on macOS also
+/// Apple's own binaries (`/bin/sh`), whose environment the kernel withholds.
+pub fn env_var(pid: Pid, name: &str) -> Option<String> {
+    let env = imp::environ(pid)?;
+    env.split(|&b| b == 0)
+        .filter_map(|kv| std::str::from_utf8(kv).ok()?.split_once('='))
+        .find_map(|(k, v)| (k == name).then(|| v.to_string()))
 }
 
 /// `(pid, comm)` of the live members of `pgid`, for diagnostics (G2, G3).

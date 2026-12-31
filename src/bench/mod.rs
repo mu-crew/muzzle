@@ -26,16 +26,18 @@ pub fn burn_main(args: &BenchBurnArgs) -> anyhow::Result<ExitCode> {
 /// dir and is reused across runs.
 pub fn probe_main(args: &BenchProbeArgs) -> anyhow::Result<ExitCode> {
     let samples = args.samples.unwrap_or(1);
-    let interval = args.interval.unwrap_or(60.0);
-    if !(interval.is_finite() && interval >= 0.0) {
-        eprintln!("muzzle: --interval {interval}: must be a number of seconds");
-        return Ok(ExitCode::from(crate::exit::USAGE));
-    }
+    let interval = match crate::run::seconds("--interval", args.interval) {
+        Ok(i) => i.unwrap_or(Duration::from_secs(60)),
+        Err(e) => {
+            eprintln!("muzzle: {e}");
+            return Ok(ExitCode::from(crate::exit::USAGE));
+        }
+    };
     let store = crate::state::Store::open_default()?;
     let p = probe::Probe::open(&store.dir().join("bench").join("probe-repo"))?;
     for i in 0..samples {
         if i > 0 {
-            std::thread::sleep(Duration::from_secs_f64(interval));
+            std::thread::sleep(interval);
         }
         let line = serde_json::to_string(&p.burst()?.sample(replay::now_ms()))? + "\n";
         match &args.out {

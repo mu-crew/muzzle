@@ -387,7 +387,7 @@ fn bad_usage(msg: impl std::fmt::Display) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::from(exit::USAGE))
 }
 
-fn seconds(flag: &str, v: Option<f64>) -> Result<Option<Duration>, String> {
+pub(crate) fn seconds(flag: &str, v: Option<f64>) -> Result<Option<Duration>, String> {
     match v {
         None => Ok(None),
         // `try_`: 1e30 is finite but no Duration, and `from_secs_f64`
@@ -528,34 +528,33 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
     };
     let (holder, budget) = match q.wait(enqueued, queue_timeout)? {
         Turn::Admitted(h, b) => (*h, b),
-        Turn::Gave(code) => {
-            if code == exit::SELF_OVERLAP {
-                // So a harness renders a `muzzle:` line, not "No report".
-                if let Some(path) = &args.report {
-                    let t = report::Times {
-                        waited_s: 0.0,
-                        ran_s: 0.0,
-                        admitted_ms: None,
-                        released_ms: None,
-                    };
-                    let c = &report_claim;
-                    if let Err(e) = report::write_report(
-                        path,
-                        &t,
-                        Some(c.slots),
-                        Some(c.class),
-                        c.rule.as_deref(),
-                        c.repo.as_deref(),
-                        code,
-                        false,
-                        None,
-                        false,
-                    ) {
-                        eprintln!("muzzle: {e:#}");
-                    }
+        Turn::Gave(code) => return Ok(ExitCode::from(code)),
+        Turn::Refused(slots) => {
+            // So a harness renders a `muzzle:` line, not "No report".
+            if let Some(path) = &args.report {
+                let t = report::Times {
+                    waited_s: 0.0,
+                    ran_s: 0.0,
+                    admitted_ms: None,
+                    released_ms: None,
+                };
+                let c = &report_claim;
+                if let Err(e) = report::write_report(
+                    path,
+                    &t,
+                    Some(slots),
+                    Some(c.class),
+                    c.rule.as_deref(),
+                    c.repo.as_deref(),
+                    exit::SELF_OVERLAP,
+                    false,
+                    None,
+                    false,
+                ) {
+                    eprintln!("muzzle: {e:#}");
                 }
             }
-            return Ok(ExitCode::from(code));
+            return Ok(ExitCode::from(exit::SELF_OVERLAP));
         }
     };
 
@@ -641,6 +640,8 @@ mod tests {
             orphan_sample_ms: None,
             orphan_procs: None,
             grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
             claim: Claim {
                 slots: 2,
                 class: Class::Normal,

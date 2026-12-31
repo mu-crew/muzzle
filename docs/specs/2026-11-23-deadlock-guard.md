@@ -227,6 +227,23 @@ muzzle drop --force <TICKET>...   # allow dropping a healthy live holder
   - Read the holder's `pgid` and snapshot its current `(pid, start)`
     members owned by the current uid, excluding `muzzle drop`'s own
     process group.
+  - *(2026-12-31)* Signal only a group proven to be the claim's: a pgid
+    can be reused once its group empties, but not before, so one member
+    known to be the job's proves the whole group. Any of these does:
+    - a recorded process is in it with its recorded start: the muzzle, the
+      top command (`job_procs`, written at spawn or `--grace` promotion) or
+      a member at the keeper handoff (`job_procs` again);
+    - a live keeper holds the claim and a member was born before it;
+    - a member descends from the claim's live muzzle;
+    - a member's `MUZZLE_HOLD` is the claim's, ticket, pid and start. After
+      a handoff the holder's added `muzzle` field says which pid and start.
+
+    A leader whose start contradicts the record, or that is younger than
+    the live keeper, is a reuse and overrides all of them. Otherwise refuse
+    (exit 125) and change nothing. Holders from before the two added fields
+    have the keeper and `MUZZLE_HOLD` evidence. macOS withholds the
+    environment of Apple's own binaries, so there a dead muzzle's old
+    holder is refused when its job runs nothing else.
   - Release the state lock before signalling. Send `SIGTERM` to each
     verified `(pid, start)` (checking `proc::alive(pid, start)`), wait up
     to 5 s polling every 100 ms until all exit, then send `SIGKILL` only

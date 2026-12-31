@@ -231,6 +231,26 @@ fn same_pane_blocked_by_own_orphan_exits_76_at_once() {
     reap(&env, pgid);
 }
 
+/// muzzle-src-report-run-002: `report` takes a rule's current setting from
+/// its newest line, so a refused `--slots 999` must not be logged raw (D8).
+#[test]
+fn a_refused_run_records_its_slots_capped_to_the_budget() {
+    let env = Env::new("orphan_idle_s = 0\norphan_ttl = 0\n");
+    let pgid = env.orphan(Some("%9"), None);
+    let report = env._dir.path().join("report.json");
+    let mut c = env.run(Some("%9"), &["--slots", "999", "--report"]);
+    c.arg(&report).args(["--", "true"]);
+    let out = finish(c);
+    assert_eq!(out.code, Some(76), "{}", out.stderr);
+    let runs = env.runs();
+    let last = runs.last().unwrap();
+    assert_eq!(last["killed"], "self-overlap", "{runs:?}");
+    assert_eq!((&last["slots"], &last["budget"]), (&4.into(), &4.into()));
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(rep["slots"], 4);
+    reap(&env, pgid);
+}
+
 #[test]
 fn allow_concurrent_queues_behind_own_orphan() {
     for (config, flag) in [

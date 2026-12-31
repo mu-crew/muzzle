@@ -22,7 +22,7 @@ use crate::admit::rfc3339;
 use crate::cli::DropArgs;
 use crate::exit;
 use crate::proc;
-use crate::state::{Holder, Killed, RunRecord, State, Store};
+use crate::state::{Holder, Killed, ProcId, RunRecord, State, Store, hold_token};
 use crate::status::now_ms;
 
 /// SIGTERM to SIGKILL grace, polled every [`POLL`].
@@ -164,11 +164,24 @@ fn mine(pid: proc::Pid, start: proc::StartTime) -> bool {
 }
 
 /// Whether the live members `all` of `h`'s group are `h`'s own, and not a
-/// replacement group that reused the pgid (G4: no PGID-reuse). Evidence, any:
-/// - the group leader is `h`'s muzzle (`pgid == pid`) and is in the group
-///   with the recorded start; a leader present with another start is a
-///   reuse and rules everything else out;
-/// - `h`'s muzzle is alive and a member descends from it.
+/// replacement group that reused the pgid (G4: no PGID-reuse). The kernel
+/// doesn't hand out a number that still names a group, so one member known
+/// to be the job's proves the whole group. Evidence, any:
+/// - a process recorded for the claim (its muzzle, the top command, the
+///   members at a keeper handoff) is in the group with its recorded start;
+/// - a keeper holds the claim and a member was born before it: the job was
+///   still running at the handoff, so a group that reused the pgid is
+///   younger than the keeper. Only while the keeper lives, since start
+///   stamps don't order across a reboot. Holders from before `job_procs`
+///   have this too;
+/// - `h`'s muzzle is alive and a member descends from it;
+/// - a member carries the claim's `MUZZLE_HOLD`, which names the muzzle by
+///   pid and start (`holds_token`).
+///
+/// A group leader that contradicts the record is a reuse, and rules
+/// everything else out: the recorded pid with another start, or a leader
+/// younger than the keeper, which only took over once the top command had
+/// ended.
 ///
 /// G1's `orphan_procs` is not evidence: it samples by bare pgid, so after a
 /// reuse it attests to the replacement group.
@@ -176,19 +189,30 @@ fn mine(pid: proc::Pid, start: proc::StartTime) -> bool {
 /// An empty group has nothing to signal and needs no evidence.
 fn attributed(
     h: &Holder,
-    all: &[(proc::Pid, proc::StartTime)],
-    muzzle_alive: bool,
-    descends: impl Fn(proc::Pid) -> bool,
+    all: &[ProcId],
+    owner_alive: bool,
+    descends: impl Fn(ProcId) -> bool,
+    holds_token: impl Fn(ProcId) -> bool,
 ) -> bool {
     if all.is_empty() {
         return true;
     }
-    if h.pgid == Some(h.pid)
-        && let Some(&(_, start)) = all.iter().find(|(p, _)| *p as u32 == h.pid)
+    let owner = ProcId {
+        pid: h.pid,
+        start: h.start,
+    };
+    let recorded = || h.job_procs.iter().copied().chain(h.muzzle).chain([owner]);
+    let kept = h.kept && owner_alive;
+    if let Some(leader) = all.iter().find(|m| Some(m.pid) == h.pgid)
+        && (recorded().any(|r| r.pid == leader.pid && r.start != leader.start)
+            || (kept && leader.start > h.start))
     {
-        return start == h.start;
+        return false;
     }
-    muzzle_alive && all.iter().any(|&(p, _)| descends(p))
+    recorded().any(|r| all.contains(&r))
+        || (kept && all.iter().any(|m| m.start <= h.start))
+        || (owner_alive && all.iter().any(|&m| descends(m)))
+        || all.iter().any(|&m| holds_token(m))
 }
 
 /// The members of `h`'s group we may signal, with their start times,
@@ -208,20 +232,33 @@ fn snapshot(h: &Holder, pgid: proc::Pid) -> Result<Vec<Member>, String> {
             h.ticket
         )
     })?;
-    let all: Vec<(proc::Pid, proc::StartTime)> = members
+    let all: Vec<ProcId> = members
         .into_iter()
         .filter_map(|p| {
-            let s = proc::start_time(p)?;
-            (proc::pgid(p) == Some(pgid)).then_some((p, s))
+            let id = proc::identify(p)?;
+            (proc::pgid(p) == Some(pgid)).then_some(id)
         })
         .collect();
     let (hp, hs) = (h.pid as proc::Pid, h.start);
-    let descends = |p| {
-        proc::ancestors(p)
+    let descends = |m: ProcId| {
+        proc::ancestors(m.pid as proc::Pid)
             .iter()
             .any(|a| a.pid == hp && a.start == hs)
     };
-    if !attributed(h, &all, proc::is_alive(hp, hs), descends) {
+    let token = hold_token(
+        h.ticket,
+        h.muzzle.unwrap_or(ProcId {
+            pid: h.pid,
+            start: h.start,
+        }),
+    );
+    // The stamp is re-checked after the read, so the environment belongs to
+    // the sampled process.
+    let holds_token = |m: ProcId| {
+        let pid = m.pid as proc::Pid;
+        proc::env_var(pid, "MUZZLE_HOLD").as_ref() == Some(&token) && proc::is_alive(pid, m.start)
+    };
+    if !attributed(h, &all, proc::is_alive(hp, hs), descends, holds_token) {
         return Err(format!(
             "ticket {}: process group {pgid} can't be tied to this claim (its pgid may have been reused); not signalling. Drop it without --kill",
             h.ticket
@@ -229,8 +266,8 @@ fn snapshot(h: &Holder, pgid: proc::Pid) -> Result<Vec<Member>, String> {
     }
     Ok(all
         .into_iter()
-        .filter(|&(p, s)| p != own_pid && mine(p, s))
-        .map(|(p, s)| (p, s, pgid))
+        .map(|m| (m.pid as proc::Pid, m.start, pgid))
+        .filter(|&(p, s, _)| p != own_pid && mine(p, s))
         .collect())
 }
 
@@ -360,13 +397,21 @@ pub fn main(args: &DropArgs) -> anyhow::Result<ExitCode> {
         }
         Ok((done, records))
     })?;
-    let list: Vec<String> = dropped.iter().map(u64::to_string).collect();
-    println!(
-        "muzzle: dropped {} holder{}: {}",
-        dropped.len(),
-        if dropped.len() == 1 { "" } else { "s" },
-        list.join(" ")
-    );
+    // A keeper polls the group too, and may see it empty and log the run's
+    // end before drop gets to the claim.
+    let (dropped, released): (Vec<u64>, Vec<u64>) =
+        tickets.iter().partition(|t| dropped.contains(t));
+    for (what, list) in [("dropped", dropped), ("already released", released)] {
+        if !list.is_empty() {
+            let names: Vec<String> = list.iter().map(u64::to_string).collect();
+            println!(
+                "muzzle: {what} {} holder{}: {}",
+                list.len(),
+                if list.len() == 1 { "" } else { "s" },
+                names.join(" ")
+            );
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -397,6 +442,8 @@ mod tests {
             orphan_sample_ms: None,
             orphan_procs: None,
             grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
             claim: Claim {
                 slots: 2,
                 class: Class::Normal,
@@ -513,30 +560,68 @@ mod tests {
         assert!(!mine(me, proc::start_time(me).unwrap() + 1));
     }
 
+    fn id(pid: u32, start: u64) -> ProcId {
+        ProcId { pid, start }
+    }
+
     #[test]
     fn attribution_needs_evidence() {
         use crate::state::ProcCpu;
         let mut h = holder(50, "a", false, Some(50));
-        let none = |_| false;
-        assert!(attributed(&h, &[], false, none));
+        let no = |_: ProcId| false;
+        let yes = |_: ProcId| true;
+        assert!(attributed(&h, &[], false, no, no));
         // Leader present with the recorded start: ours. Another start: a
         // reused pgid, whatever else looks right.
-        assert!(attributed(&h, &[(50, 1), (51, 9)], false, none));
-        assert!(!attributed(&h, &[(50, 2), (51, 9)], true, |_| true));
+        assert!(attributed(&h, &[id(50, 1), id(51, 9)], false, no, no));
+        assert!(!attributed(&h, &[id(50, 2), id(51, 9)], true, yes, yes));
         // No leader, no evidence: ambiguous.
-        assert!(!attributed(&h, &[(51, 9)], false, none));
+        assert!(!attributed(&h, &[id(51, 9)], false, no, no));
         // A sampled member is not evidence, whatever G1 recorded.
         h.orphan_procs = Some(vec![ProcCpu {
             pid: 51,
             start: 9,
             cpu_ns: 0,
         }]);
-        assert!(!attributed(&h, &[(51, 9)], false, none));
+        assert!(!attributed(&h, &[id(51, 9)], false, no, no));
         // A descendant of a live muzzle counts only while it lives.
         h.orphan_procs = None;
         h.pgid = Some(60);
-        assert!(attributed(&h, &[(61, 9)], true, |_| true));
-        assert!(!attributed(&h, &[(61, 9)], false, |_| true));
+        assert!(attributed(&h, &[id(61, 9)], true, yes, no));
+        assert!(!attributed(&h, &[id(61, 9)], false, yes, no));
+        // The claim's own MUZZLE_HOLD needs no muzzle.
+        assert!(attributed(&h, &[id(61, 9)], false, no, yes));
+    }
+
+    #[test]
+    fn a_recorded_process_attributes_a_dead_muzzles_group() {
+        let no = |_: ProcId| false;
+        let yes = |_: ProcId| true;
+        let mut h = holder(50, "a", false, Some(60));
+        h.job_procs = vec![id(60, 5)];
+        assert!(attributed(&h, &[id(60, 5), id(61, 9)], false, no, no));
+        // The top command's pid, reused: not even a token helps.
+        assert!(!attributed(&h, &[id(60, 6), id(61, 9)], false, no, yes));
+        // A recorded pid that isn't the leader is just not evidence.
+        h.job_procs = vec![id(61, 5)];
+        assert!(!attributed(&h, &[id(61, 9)], false, no, no));
+    }
+
+    #[test]
+    fn a_live_keeper_attributes_only_members_older_than_itself() {
+        let no = |_: ProcId| false;
+        let mut h = holder(50, "a", true, Some(60));
+        h.start = 100;
+        // No `job_procs`: a holder an older muzzle wrote.
+        assert!(attributed(&h, &[id(61, 90), id(62, 120)], true, no, no));
+        assert!(!attributed(&h, &[id(62, 120)], true, no, no));
+        // A dead keeper's stamp may be from before a reboot.
+        assert!(!attributed(&h, &[id(61, 90)], false, no, no));
+        // A leader born after the handoff leads another group.
+        assert!(!attributed(&h, &[id(60, 110), id(61, 90)], true, no, no));
+        // The members recorded at the handoff outlive the keeper's say.
+        h.job_procs = vec![id(61, 90)];
+        assert!(attributed(&h, &[id(61, 90)], false, no, no));
     }
 
     #[test]

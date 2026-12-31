@@ -16,6 +16,7 @@ use super::{Heartbeat, KILL_GRACE, POLL, TICK, take_signal};
 use crate::cli::RunArgs;
 use crate::exit;
 use crate::proc::{self, Pid};
+use crate::state::ProcId;
 
 /// Who gets a signal meant for the job.
 #[derive(Clone, Copy)]
@@ -62,6 +63,16 @@ impl Target {
         if !(tty && matches!(self, Target::GroupButMe { .. })) {
             self.signal(sig);
         }
+    }
+
+    /// G4: [`Target::others`] with their start stamps, for the holder. Any
+    /// subset proves the group, so `state.json` keeps at most 64.
+    pub(super) fn identify(self) -> Vec<ProcId> {
+        self.others()
+            .into_iter()
+            .filter_map(proc::identify)
+            .take(64)
+            .collect()
     }
 
     /// Live members other than muzzle; empty for a nested child.

@@ -12,7 +12,7 @@ use super::spawn::{Deadline, Fired, Launches, Target, exit_code, spawn_failed, s
 use super::{Heartbeat, now_ms, scope_populated};
 use crate::cli::RunArgs;
 use crate::proc::{self, Pid, StartTime};
-use crate::state::{Budget, EnforcedReason, Holder, Killed, ScopeProbe, Store};
+use crate::state::{Budget, EnforcedReason, Holder, Killed, ProcId, ScopeProbe, Store, hold_token};
 
 /// One admitted run, from spawn to release.
 pub(super) struct Job<'a> {
@@ -96,7 +96,13 @@ impl Job<'_> {
             .env("MAKEFLAGS", format!("-j{n}"))
             .env(
                 "MUZZLE_HOLD",
-                format!("{}:{}:{}", self.ticket, self.me, self.my_start),
+                hold_token(
+                    self.ticket,
+                    ProcId {
+                        pid: self.me,
+                        start: self.my_start,
+                    },
+                ),
             );
         // D16: the new group is never given the terminal; a job that
         // needs it is ended by `supervise` (see `terminal_stop`).
@@ -270,8 +276,10 @@ impl Job<'_> {
                 }
             };
             let pgid = if self.leader { self.me } else { c.id() };
+            self.holder.job_procs = proc::identify(c.id() as Pid).into_iter().collect();
             spawned = Some(Ok(c));
             if let Some(h) = s.holder_mut(self.ticket) {
+                h.job_procs = self.holder.job_procs.clone();
                 apply_spawned(h, pgid, enforced, reason, scope, probe);
             }
             Ok(())
@@ -324,6 +332,7 @@ impl Job<'_> {
         if let Err(e) = self.store.update(now_ms(), |s| {
             if let Some(h) = s.holder_mut(self.ticket) {
                 apply(h);
+                h.job_procs = self.holder.job_procs.clone();
             }
             Ok(())
         }) {

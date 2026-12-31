@@ -354,7 +354,10 @@ muzzle drop --kill 42     # SIGTERM, up to 5 s, SIGKILL verified survivors first
 ```
 
 `--kill` needs a spawned job and signals only current-user group members it
-verified by pid and start time, never drop's own group. For a container
+verified by pid and start time, never drop's own group. It works for kept and
+dead-muzzle claims alike, but exits 125 and signals nothing when it can't tell
+the claim's group from one that reused its number. If the keeper sees the job
+end first, it logs the run itself and drop says `already released`. For a container
 scope it stops the scope if reachable; otherwise it releases the claim and
 warns the workload could not be stopped. Drops log `killed: "dropped"`.
 
