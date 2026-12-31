@@ -734,33 +734,57 @@ fn kill_never_drops_the_claim_over_a_process_forked_on_sigterm() {
     }
 }
 
-/// On Linux a job's processes that left its group are still in its scope,
-/// and end with it.
+/// The SIGKILL goes member by member, and ends a job that ignores SIGTERM
+/// and forks meanwhile.
+#[test]
+fn kill_ends_a_job_that_keeps_forking() {
+    let env = Env::new();
+    let ready = env.path("ready");
+    let mut child = slow_spawn(&format!(
+        "trap '' TERM; touch {}; while :; do sleep 0.05 & sleep 0.01; done",
+        ready.display()
+    ));
+    wait_for(&ready);
+    let pgid = child.id() as i32;
+    env.seed(vec![led(7, pgid)]);
+    let o = env.drop(&["--kill", "--force", "7"]);
+    let left = proc::group_members(pgid).unwrap();
+    if !left.is_empty() {
+        sigkill_group(pgid);
+    }
+    let _ = child.wait();
+    assert_eq!(code(&o), 0, "{o:?}");
+    assert!(left.is_empty(), "{left:?}");
+    assert!(env.tickets().is_empty());
+}
+
+/// On Linux a job's processes that left its group are still in its scope.
+/// They are gone when drop releases the claim, also those that ignore the
+/// SIGTERM and outlive the group.
 #[test]
 fn kill_ends_what_left_the_group_through_the_scope() {
     if !proc::systemd_user_reachable() {
         eprintln!("skipped: no systemd user manager");
         return;
     }
-    let env = Env::new();
-    let pid_file = env.path("away");
-    let away = format!(
-        "setsid sh -c 'echo $$ > {0}.tmp; mv {0}.tmp {0}; exec sleep 60' & sleep 60",
-        pid_file.display()
-    );
-    let h = orphaned(&env, Orphan::DeadMuzzle, false, &[], &["sh", "-c", &away]);
-    wait_for(&pid_file);
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let start = proc::start_time(pid).unwrap();
-    assert!(h.unit.is_some());
-    assert_kills(&env, &h, "scoped");
-    let t = Instant::now();
-    while proc::is_alive(pid, start) {
-        assert!(t.elapsed() < Duration::from_secs(10), "{pid} survived");
-        std::thread::sleep(Duration::from_millis(20));
+    for trap in ["", "trap \"\" TERM; "] {
+        let env = Env::new();
+        let pid_file = env.path("away");
+        let away = format!(
+            "setsid sh -c '{trap}echo $$ > {0}.tmp; mv {0}.tmp {0}; exec sleep 60' & sleep 60",
+            pid_file.display()
+        );
+        let h = orphaned(&env, Orphan::DeadMuzzle, false, &[], &["sh", "-c", &away]);
+        wait_for(&pid_file);
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let start = proc::start_time(pid).unwrap();
+        assert!(h.unit.is_some());
+        assert_kills(&env, &h, &format!("scoped, {trap:?}"));
+        // At once: the claim is gone, so the job has to be.
+        assert!(!proc::is_alive(pid, start), "{trap:?}: {pid} survived");
     }
 }

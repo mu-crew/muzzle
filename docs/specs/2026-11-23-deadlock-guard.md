@@ -257,8 +257,10 @@ muzzle drop --force <TICKET>...   # allow dropping a healthy live holder
   - *(2026-12-31)* Follow the group, not the first listing: list it again
     every 20 ms through the grace and the SIGKILL. A new member beside a
     known one is the job's (a worker forked it in its SIGTERM handler): it
-    gets the rest of the grace, then the SIGKILL, which goes to the whole
-    group at once. The holder is removed only when the group is empty. One
+    gets the rest of the grace, then the SIGKILL. That goes to each verified
+    member and never to the pgid, which can be another group's by then; the
+    members get a SIGSTOP first, so that none forks away meanwhile. The
+    holder is removed only when the group is empty, and the scope too. One
     that isn't within 2 s of the SIGKILL, or whose members nothing known
     vouches for any more, keeps its claim, and drop exits 125.
   - If `pgid == None` (admitted, not yet spawned): refuse `--kill`
@@ -266,14 +268,13 @@ muzzle drop --force <TICKET>...   # allow dropping a healthy live holder
     that `s.holder_mut(self.ticket)` still exists *before* `cmd.spawn()`
     so a `--force` drop before spawn aborts cleanly instead of launching
     an unclaimed job.
-  - For D16a container scopes (`h.scope.is_some()`): if systemd user
-    manager is reachable, call `stop_unit`; otherwise drop the slot claim
-    and warn on stderr that the container workload could not be stopped.
-    *(2026-12-31)* Any run in a scope is ended through it, once verified as
-    above: `systemctl stop`, and SIGKILL to the scope after the grace. For a
-    container run the scope must be empty before the claim goes. If it can't
-    be stopped the claim stays (exit 125), since the job still uses the
-    slots; drop it without `--kill` to give them up.
+  - *(2026-12-31, replaces "drop the claim and warn")* Any run in a scope,
+    host or D16a container, is ended through it, once verified as above:
+    `systemctl stop`, and SIGKILL to the scope after the grace. The scope
+    must be empty before the claim goes, since a process can leave the group
+    but not the scope. If it can't be stopped or doesn't empty, the claim
+    stays and drop exits 125: the job still uses the slots. Drop it without
+    `--kill` to give them up.
 - **No double-logging on foreground `--force` drop (`src/run/report.rs`):**
   - `release()` appends a run record only when `s.remove(self.ticket)`
     returns `true` (if the ticket was already dropped/pruned, its

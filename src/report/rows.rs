@@ -44,7 +44,7 @@ pub struct Row {
     pub runs: usize,
     pub clean: usize,
     pub oom: usize,
-    /// The slots of the latest admitted run: the setting now in force.
+    /// The slots of the run admitted last: the setting now in force.
     pub slots: u32,
     pub wait_s: Option<P5090>,
     pub run_s: Option<P5090>,
@@ -68,9 +68,11 @@ pub fn row(rule: Option<String>, runs: &[&Run], host: Host) -> Row {
     let latest = runs.last().expect("a row has runs");
     // A refused run (G2, exit 76) held nothing, and may have asked for more
     // than the rule's setting. With only refusals theirs is all there is.
+    // By start, not end: a long run at the old setting can end last.
     let slots = runs
         .iter()
-        .rfind(|r| r.rec.killed != Some(Killed::SelfOverlap))
+        .filter(|r| r.rec.killed != Some(Killed::SelfOverlap))
+        .max_by(|a, b| a.run_start().total_cmp(&b.run_start()))
         .unwrap_or(latest)
         .rec
         .slots;
@@ -547,6 +549,21 @@ mod tests {
         assert_eq!(one_row(&runs).slots, 4);
         // Nothing but refusals: the slots they asked for.
         assert_eq!(one_row(&[refused]).slots, 4);
+    }
+
+    /// A long run at the old 2 slots that ends after shorter ones at 4 were
+    /// admitted: the rule runs at 4 now.
+    #[test]
+    fn the_run_admitted_last_sets_the_current_slots() {
+        let mut runs = with_cores(T0 + 1e6, 4, &[3.8; 5]);
+        let mut long = run(T0 + 2e6, 1.5e6);
+        long.rec.slots = 2;
+        runs.push(long);
+        assert!(runs[5].run_start() < runs[0].run_start());
+        let r = one_row(&runs);
+        assert_eq!(r.slots, 4);
+        let (slots, tag, evidence) = slots_tag(&r.suggest);
+        assert_eq!((slots, tag), (6, Tag::Experiment), "{evidence}");
     }
 
     #[test]

@@ -359,10 +359,10 @@ scope is ended through its scope. It works for kept and dead-muzzle claims
 alike, but exits 125 and signals nothing when it can't tell the claim's job
 from something that reused its number, which includes every claim from before
 a reboot or from a muzzle older than this. It also exits 125, and keeps the
-claim, when the job isn't gone in the end or a container's scope can't be
-stopped. `drop` without `--kill` always frees the slots. If the keeper sees
-the job end first, it logs the run itself and drop says `already released`.
-Drops log `killed: "dropped"`.
+claim, when the job isn't gone in the end: its group or its scope still has
+processes, or a container's scope can't be stopped. `drop` without `--kill`
+always frees the slots. If the keeper sees the job end first, it logs the run
+itself and drop says `already released`. Drops log `killed: "dropped"`.
 
 ### Heredocs, throwaway scripts, and retroactive `--grace`
 

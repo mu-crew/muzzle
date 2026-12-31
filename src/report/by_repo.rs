@@ -32,7 +32,7 @@ pub struct RepoRow {
     /// `None` shows as `(none)`: the run's cwd was in no repo.
     pub repo: Option<String>,
     pub now: Now,
-    /// `row.slots` is the latest admitted run's slots: the "runs used" figure.
+    /// `row.slots` is the slots of the run admitted last: the "runs used" figure.
     pub row: Row,
 }
 

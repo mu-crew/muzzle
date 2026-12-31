@@ -20,11 +20,12 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 
 use super::probe::{Burst, Probe};
 use crate::cli::{BenchMode, BenchRunArgs, BenchTier};
@@ -191,13 +192,14 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
             plan.run_call(i, &call, t0, t0_ms)
         }));
     }
-    let outcomes = handles
-        .into_iter()
-        .map(|h| h.join().expect("call thread panicked"))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Every thread has ended before an error returns and releases `--out`:
+    // their children write there.
+    let outcomes = join_all(handles);
     let makespan = t0.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
-    prober.join().expect("probe thread panicked")?;
+    let probed = join_all(vec![prober]);
+    let outcomes = outcomes?;
+    probed?;
     let _ = std::fs::remove_dir_all(out.join("probe-repo"));
 
     // runs.jsonl stays next to the result; it is local state (never
@@ -237,6 +239,15 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     publish(&out, "summary.md", &summary(&result))?;
     eprintln!("muzzle: bench: wrote {}", out.join("result.json").display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Waits for all of `threads`, then returns their results, or the first error.
+fn join_all<T>(threads: Vec<JoinHandle<anyhow::Result<T>>>) -> anyhow::Result<Vec<T>> {
+    let ended: Vec<_> = threads.into_iter().map(JoinHandle::join).collect();
+    ended
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|_| Err(anyhow!("a bench thread panicked"))))
+        .collect()
 }
 
 /// Left in `--out` by every bench run: the entries it replaces there are an
@@ -336,15 +347,31 @@ fn create_new(path: &Path) -> std::io::Result<File> {
 }
 
 /// Writes `out/name` through a temp file and a rename, which replaces a link
-/// of that name instead of writing through it.
+/// of that name instead of writing through it. The temp file is always a new
+/// one: whatever else has such a name may be the user's.
 fn publish(out: &Path, name: &str, text: &str) -> anyhow::Result<()> {
-    let tmp = out.join(format!(".{name}.tmp"));
-    // A crashed run's.
-    remove(&tmp)?;
-    create_new(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
+    let context = || format!("writing {name} in {}", out.display());
+    let (tmp, mut file) = new_tmp(out, name).with_context(context)?;
+    file.write_all(text.as_bytes())
         .and_then(|()| std::fs::rename(&tmp, out.join(name)))
-        .with_context(|| format!("writing {name} in {}", out.display()))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(context)
+}
+
+/// Creates `.<name>.<pid>.<n>.tmp` in `out`, with the first free `n`.
+fn new_tmp(out: &Path, name: &str) -> std::io::Result<(PathBuf, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = out.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Removes a file, link or directory tree, if it is there. A leftover would
@@ -393,7 +420,11 @@ mod tests {
         let (out, mine) = (dir.path().join("out"), dir.path().join("mine"));
         std::fs::create_dir(&out).unwrap();
         std::fs::write(&mine, "mine").unwrap();
-        for name in ["result.json", ".result.json.tmp"] {
+        // Names a temp file could have: neither replaced nor followed.
+        let pid = std::process::id();
+        let mut taken = vec![".result.json.tmp".to_string()];
+        taken.extend((0..20).map(|n| format!(".result.json.{pid}.{n}.tmp")));
+        for name in taken.iter().map(String::as_str).chain(["result.json"]) {
             std::os::unix::fs::symlink(&mine, out.join(name)).unwrap();
         }
         publish(&out, "result.json", "new").unwrap();
@@ -401,7 +432,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&result).unwrap(), "new");
         assert!(result.symlink_metadata().unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        for name in &taken {
+            assert_eq!(std::fs::read_link(out.join(name)).unwrap(), mine);
+        }
+        // A failed write takes its temp file along, and nothing else.
+        std::fs::create_dir(out.join("summary.md")).unwrap();
+        assert!(publish(&out, "summary.md", "new").is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), taken.len() + 2);
+    }
+
+    #[test]
+    fn every_thread_has_ended_when_one_fails() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let slow = ended.clone();
+        let threads = vec![
+            std::thread::spawn(|| bail!("first")),
+            std::thread::spawn(|| panic!("a panic is an error too")),
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                slow.store(true, Ordering::Relaxed);
+                Ok(())
+            }),
+        ];
+        assert_eq!(join_all(threads).unwrap_err().to_string(), "first");
+        assert!(ended.load(Ordering::Relaxed));
     }
 
     #[test]

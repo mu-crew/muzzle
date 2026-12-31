@@ -10,6 +10,7 @@
 //! 3. remove the holders and append their `killed: "dropped"` lines. One that
 //!    its muzzle or keeper released meanwhile has its line already.
 
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// Short, because a group is followed by its known members: a worker that
 /// forks and then exits must be seen in between (see [`Group::look`]).
 const POLL: Duration = Duration::from_millis(20);
+/// Bounds [`Group::kill`]'s stop rounds; [`end`] calls it again anyway.
+const FREEZES: usize = 10;
 
 /// The selector check, which needs no state: run before the store is opened
 /// so a bad invocation never reads (or quarantines) `state.json`.
@@ -192,8 +195,21 @@ fn attributed(
 /// Whether `m` runs in the scope `unit`; false on macOS.
 fn in_unit(m: ProcId, unit: Option<&str>) -> bool {
     unit.is_some_and(|unit| {
-        proc::cgroup_of(m.pid as proc::Pid).is_some_and(|dir| dir.iter().any(|part| *part == *unit))
+        proc::cgroup_of(m.pid as proc::Pid).is_some_and(|dir| is_unit_dir(&dir, unit))
     })
+}
+
+/// Whether the cgroup `dir` is that of the user manager's unit `unit`, or
+/// one the job made below it. The manager puts a scope right under its
+/// slices (`user@1000.service/app.slice/UNIT`), so the name further down is
+/// only a directory some other unit made.
+fn is_unit_dir(dir: &Path, unit: &str) -> bool {
+    dir.iter()
+        .map(|part| part.to_string_lossy())
+        .skip_while(|part| !(part.starts_with("user@") && part.ends_with(".service")))
+        .skip(1)
+        .find(|part| !part.ends_with(".slice"))
+        .is_some_and(|part| part == unit)
 }
 
 /// What a [`Group::look`] found.
@@ -252,24 +268,20 @@ impl Group {
         }
     }
 
-    /// SIGKILL, after a [`Look::Ours`]. The whole group in one call when all
-    /// of it is ours to signal: member by member, a build forking all the
-    /// time would leave one behind that nothing known vouches for.
-    fn kill(&self) {
-        let mut left = self.known.iter().filter(|m| {
-            let pid = m.pid as proc::Pid;
-            proc::pgid(pid) == Some(self.pgid) && proc::is_alive(pid, m.start)
-        });
-        // One at least: with nobody known left the number may be another's.
-        if left
-            .next()
-            .is_some_and(|m| left.chain([m]).all(|m| mine(m.pid as proc::Pid, m.start)))
-        {
-            // SAFETY: `look` just found this group to be the claim's.
-            unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
-        } else {
-            self.signal(libc::SIGKILL, |_| true);
+    /// SIGKILL, after a [`Look::Ours`], to each member and never to the
+    /// group: its last member can exit just before the call, and the number
+    /// be another group's by then. They are stopped first, until a listing
+    /// has no new one: a build forking all the time would otherwise leave
+    /// one behind that nothing known vouches for.
+    fn kill(&mut self) {
+        for _ in 0..FREEZES {
+            let seen = self.known.len();
+            self.signal(libc::SIGSTOP, |_| true);
+            if self.look() != Look::Ours || self.known.len() == seen {
+                break;
+            }
         }
+        self.signal(libc::SIGKILL, |_| true);
     }
 }
 
@@ -294,8 +306,8 @@ struct Plan {
     ticket: u64,
     /// The job's scope, verified.
     unit: Option<String>,
-    /// D16a: a container's job is only in the scope, so that has to empty
-    /// too. Any other job is done when its group is.
+    /// D16a: a container's job is only in the scope, so without systemd
+    /// there is nothing to signal.
     container: bool,
     probe: Option<ScopeProbe>,
     /// `None` when there is nothing to signal.
@@ -315,7 +327,11 @@ impl Plan {
                 h.ticket
             ))
         };
-        if let (Some(scope), None) = (&h.scope, &unit) {
+        // A host run's scope is gone with its boot. Otherwise it may still
+        // have processes, which an empty group doesn't rule out.
+        let rebooted = matches!((h.boot.as_deref(), boot), (Some(a), Some(b)) if a != b);
+        let scope = h.scope.as_ref().or(h.unit.as_ref().filter(|_| !rebooted));
+        if let (Some(scope), None) = (scope, &unit) {
             return refuse(format!("scope {scope}"));
         }
         // SAFETY: getpgrp has no preconditions.
@@ -356,12 +372,13 @@ impl Plan {
         })
     }
 
+    /// The scope has no processes, or there is none. Asked of every scoped
+    /// run: a host job's can leave the group (`setsid`) but not the scope.
     fn scope_done(&self) -> bool {
-        !self.container
-            || !self
-                .unit
-                .as_deref()
-                .is_some_and(|u| crate::run::scope_populated(u, self.probe.as_ref()))
+        !self
+            .unit
+            .as_deref()
+            .is_some_and(|u| crate::run::scope_populated(u, self.probe.as_ref()))
     }
 
     /// SIGTERM to the whole job. systemd does it for a scope, where it also
@@ -375,6 +392,7 @@ impl Plan {
                 Ok(()) => self.stopping = true,
                 // Only the scope has a container's job.
                 Err(e) if self.container => return Err(e),
+                // The group still gets its signals; `done` asks the scope.
                 Err(_) => {}
             }
         }
@@ -391,8 +409,9 @@ impl Plan {
         self.group.as_mut().is_none_or(|g| g.look() == Look::Empty) && self.scope_done()
     }
 
+    /// Also when the stop failed: the scope is what has to empty.
     fn kill_scope(&self) {
-        if let Some(unit) = self.unit.as_ref().filter(|_| self.stopping) {
+        if let Some(unit) = self.unit.as_ref().filter(|_| !self.scope_done()) {
             // Fails when the scope emptied meanwhile; `done` decides.
             let _ = systemctl(&["kill", "--signal=SIGKILL", unit]);
         }
@@ -724,6 +743,27 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_is_matched_where_the_user_manager_puts_it() {
+        let unit = "muzzle-7-1-7.scope";
+        let manager = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service";
+        let is = |rest: &str| is_unit_dir(Path::new(&format!("{manager}/{rest}")), unit);
+        assert!(is("app.slice/muzzle-7-1-7.scope"));
+        assert!(is("muzzle-7-1-7.scope"));
+        assert!(is("app.slice/app-x.slice/muzzle-7-1-7.scope"));
+        // The job made a cgroup of its own.
+        assert!(is("app.slice/muzzle-7-1-7.scope/job"));
+        // Part of a name, or a directory in another unit.
+        assert!(!is("app.slice/x-muzzle-7-1-7.scope"));
+        assert!(!is("app.slice/muzzle-7-1-7.scope.d"));
+        assert!(!is("app.slice/other.scope/muzzle-7-1-7.scope"));
+        assert!(!is("app.slice"));
+        assert!(!is_unit_dir(
+            Path::new("/sys/fs/cgroup/system.slice/muzzle-7-1-7.scope"),
+            unit
+        ));
+    }
+
+    #[test]
     fn a_scope_is_verified_by_boot_and_name() {
         let mut h = holder(7, "a", false, Some(20));
         h.unit = Some("muzzle-7-1-7.scope".into());
@@ -742,7 +782,12 @@ mod tests {
         // Another claim's, even one whose ticket ends the same.
         h.unit = Some("muzzle-7-1-17.scope".into());
         assert_eq!(verified_unit(&h, Some("a")), None);
-        // A container claim whose scope isn't verified is refused.
+        // A claim whose scope isn't verified is refused, a host run's too,
+        // unless that scope went with its boot.
+        h.pgid = None;
+        assert!(Plan::new(&h, Some("a")).unwrap_err().contains("scope"));
+        assert!(Plan::new(&h, None).unwrap_err().contains("scope"));
+        assert!(Plan::new(&h, Some("b")).is_ok());
         h.scope = h.unit.clone();
         assert!(Plan::new(&h, Some("a")).unwrap_err().contains("scope"));
     }
