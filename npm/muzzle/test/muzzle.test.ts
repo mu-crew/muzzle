@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   createExtension,
-  evaluateAdvice,
+  evaluateDoctorAdvice,
+  evaluateReportAdvice,
   findMuzzle,
   forCall,
   formatQueueStatus,
@@ -828,48 +829,43 @@ test("remote bash with REMOTE_MUZZLE_STATUS shows remote queue even without loca
   await emit("session_shutdown", {});
 });
 
-test("evaluateAdvice heuristics: config errors, warnings, OOM, weight drift, anonymous rows, machine drift", () => {
-  assert.equal(evaluateAdvice({ config_exists: true, config_error: null, rules: 5, warnings: [] }, { rules: [] }), null);
-  assert.match(evaluateAdvice({ config_error: "bad toml" }, null)!, /config error/);
+test("advice heuristics: config errors, warnings, OOM, weight drift, anonymous rows, machine drift", () => {
+  assert.equal(evaluateDoctorAdvice({ config_exists: true, config_error: null, rules: 5, warnings: [] }), null);
+  assert.match(evaluateDoctorAdvice({ config_error: "bad toml" })!, /config error/);
   // Missing config with built-in default rules (rules: 3) does not say "no rules configured".
-  assert.equal(evaluateAdvice({ config_exists: false, config_error: null, rules: 3, warnings: [] }, null), null);
-  assert.match(evaluateAdvice({ config_exists: true, rules: 0 }, null)!, /no rules configured/);
-  assert.match(evaluateAdvice({ config_exists: true, rules: 3, warnings: ["stale hook"] }, null)!, /1 doctor warning/);
+  assert.equal(evaluateDoctorAdvice({ config_exists: false, config_error: null, rules: 3, warnings: [] }), null);
+  assert.match(evaluateDoctorAdvice({ config_exists: true, rules: 0 })!, /no rules configured/);
+  assert.match(evaluateDoctorAdvice({ config_exists: true, rules: 3, warnings: ["stale hook"] })!, /1 doctor warning/);
   // OOM detected even when capped at current slots or another suggestion won.
   assert.match(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { rules: [{ rule: "gate", oom: 1, slots: 8, suggest: { slots: 8, tag: "oom" } }] },
     )!,
     /1 rule hit OOM/,
   );
   // Anonymous (rule: null) rows are ignored.
   assert.equal(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { rules: [{ rule: null, oom: 0, slots: 2, suggest: { slots: 6, tag: "measured" } }] },
     ),
     null,
   );
   // Single 1-slot drift is ignored as minor noise.
   assert.equal(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { rules: [{ rule: "lint", slots: 2, suggest: { slots: 1, tag: "measured" } }] },
     ),
     null,
   );
   // Single >=2-slot drift or >=2 drifted rules triggers re-tune banner.
   assert.match(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { rules: [{ rule: "cargo-test", slots: 2, suggest: { slots: 5, tag: "measured" } }] },
     )!,
     /1 rule has weight suggestions/,
   );
   assert.match(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       {
         rules: [
           { rule: "a", slots: 2, suggest: { slots: 1, tag: "measured" } },
@@ -881,15 +877,13 @@ test("evaluateAdvice heuristics: config errors, warnings, OOM, weight drift, ano
   );
   // Machine-level blocked-idle and unclaimed load.
   assert.match(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { machine: { runs: 25, held_slot_s: 100, blocked_idle_slot_s: 30, queue_nonempty: 0.1 }, rules: [] },
     )!,
     /blocked-idle/,
   );
   assert.match(
-    evaluateAdvice(
-      { config_exists: true, rules: 3, warnings: [] },
+    evaluateReportAdvice(
       { machine: { runs: 25, budget: 16, unclaimed_load: { n: 25, p50: 8, p90: 13 } }, rules: [] },
     )!,
     /unclaimed load/,

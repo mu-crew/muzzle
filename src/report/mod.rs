@@ -81,46 +81,30 @@ fn resolve_host(
     const MB: f64 = 1024.0 * 1024.0;
     let measured = reading.map(|(c, r)| r as f64 / c as f64 / MB);
     let stored = live.map(|b| b.ram_per_slot as f64 / MB);
-    match (config_slots, live) {
-        // As doctor checks.rs: no reading means the run would fail to read
-        // too, so the stored RAM beats nothing.
-        (Some(slots), _) => Host {
-            mem_per_slot_mb: measured.or(stored),
-            budget: Some(slots),
-            config_slots: Some(slots),
-        },
-        (None, Some(b)) => Host {
-            mem_per_slot_mb: stored,
-            budget: Some(b.budget),
-            config_slots: None,
-        },
-        (None, None) => Host {
-            mem_per_slot_mb: measured,
-            budget: None,
-            config_slots: None,
-        },
+    // With an explicit budget, prefer measured RAM when available.
+    let mem_per_slot_mb = if config_slots.is_some() {
+        measured.or(stored)
+    } else {
+        stored.or(measured)
+    };
+    Host {
+        mem_per_slot_mb,
+        budget: config_slots.or(live.map(|b| b.budget)),
+        config_slots,
     }
 }
 
-/// The span `runlog::read` needs for `args`, so archives outside it stay
-/// unopened (P11); `None` reads everything. A run counts in the machine
-/// figures while it waits or holds, so a line that ends shortly after
-/// `until` can still matter: the end gets a day of slack.
+/// The span `runlog::read` needs for `args` (P11). `None` reads everything.
+/// A run counts in the machine figures while it waits or holds, so the
+/// end gets a day of slack beyond `until`.
 fn read_span(args: &ReportArgs, now: f64) -> Option<(f64, f64)> {
     // A bad date reads everything; `render` then reports it.
-    let point = |s: &Option<String>, upper| match s {
-        Some(s) => parse_point(s, now, upper).map(Some).ok(),
-        None => Some(None),
-    };
     let periods: Vec<Period> = match &args.compare {
         Some(cmp) => cmp
             .iter()
             .map(|p| parse_range(p, now).ok())
             .collect::<Option<_>>()?,
-        None => vec![Period {
-            since: point(&args.since, false)?,
-            until: point(&args.until, true)?,
-        }],
+        None => vec![period(args, now).ok()?],
     };
     let since = periods
         .iter()

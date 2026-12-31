@@ -205,6 +205,38 @@ pub fn hold_token(ticket: u64, muzzle: ProcId) -> String {
     format!("{ticket}:{}:{}", muzzle.pid, muzzle.start)
 }
 
+#[cfg(test)]
+impl Holder {
+    pub(crate) fn fixture(claim: Claim) -> Self {
+        Self {
+            ticket: 1,
+            pid: 2,
+            start: 3,
+            pgid: None,
+            run_start_ms: 0,
+            waited_s: 0.0,
+            enforced: false,
+            kept: false,
+            enforced_reason: None,
+            scope: None,
+            probe: None,
+            admit_load1: None,
+            admit_held: None,
+            seen_ms: None,
+            orphan_since_ms: None,
+            orphan_active_ms: None,
+            orphan_sample_ms: None,
+            orphan_procs: None,
+            grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
+            boot: None,
+            unit: None,
+            claim,
+        }
+    }
+}
+
 /// G1: one group member's CPU at a sample. `(pid, start)` identifies the
 /// process across a pid recycle; `cpu_ns` is user plus system time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1234,41 +1266,16 @@ mod tests {
     fn orphan_fields_are_additive_in_a_holder() {
         let h = State::default();
         let mut s = h;
-        s.holders.push(Holder {
-            ticket: 1,
-            pid: 2,
-            start: 3,
-            pgid: None,
-            run_start_ms: 0,
-            waited_s: 0.0,
-            enforced: false,
-            kept: false,
-            enforced_reason: None,
-            scope: None,
-            probe: None,
-            admit_load1: None,
-            admit_held: None,
-            seen_ms: None,
-            orphan_since_ms: None,
-            orphan_active_ms: None,
-            orphan_sample_ms: None,
-            orphan_procs: None,
-            grace: false,
-            job_procs: Vec::new(),
-            muzzle: None,
-            boot: None,
-            unit: None,
-            claim: Claim {
-                slots: 1,
-                class: Class::Normal,
-                agent: None,
-                rule: None,
-                cwd: "/".into(),
-                repo: None,
-                cfg: None,
-                pane: None,
-            },
-        });
+        s.holders.push(Holder::fixture(Claim {
+            slots: 1,
+            class: Class::Normal,
+            agent: None,
+            rule: None,
+            cwd: "/".into(),
+            repo: None,
+            cfg: None,
+            pane: None,
+        }));
         let text = serde_json::to_string(&s).unwrap();
         assert!(!text.contains("orphan"), "{text}");
         // A state written before the fields loads with them absent.
@@ -1287,32 +1294,7 @@ mod tests {
     #[test]
     fn grace_is_additive_in_a_holder() {
         let mut s = State::default();
-        s.holders.push(Holder {
-            ticket: 1,
-            pid: 2,
-            start: 3,
-            pgid: None,
-            run_start_ms: 0,
-            waited_s: 0.0,
-            enforced: false,
-            kept: false,
-            enforced_reason: None,
-            scope: None,
-            probe: None,
-            admit_load1: None,
-            admit_held: None,
-            seen_ms: None,
-            orphan_since_ms: None,
-            orphan_active_ms: None,
-            orphan_sample_ms: None,
-            orphan_procs: None,
-            grace: false,
-            job_procs: Vec::new(),
-            muzzle: None,
-            boot: None,
-            unit: None,
-            claim: claim(1),
-        });
+        s.holders.push(Holder::fixture(claim(1)));
         // Omitted when false, so an older muzzle's file is unchanged.
         let text = serde_json::to_string(&s).unwrap();
         assert!(!text.contains("grace"), "{text}");

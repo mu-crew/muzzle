@@ -11,6 +11,13 @@ use super::{CgroupFigures, Pid, StartTime, Stat};
 /// `ru_maxrss` is in KiB on Linux.
 pub(super) const MAXRSS_UNIT: u64 = 1024;
 
+pub(super) fn effective_uid(pid: Pid) -> Option<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    // The kernel writes real, effective, saved and filesystem UIDs.
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
 /// Parse `/proc/<pid>/stat`. `Err(errno)` when unreadable; a process that is
 /// gone or a zombie reads as `ENOENT` or `ESRCH`.
 pub(super) fn read_stat(pid: Pid) -> Result<Stat, i32> {

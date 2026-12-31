@@ -9,11 +9,9 @@ mod result;
 mod sim;
 mod trace;
 
-pub use sim::{Real, burn_main, max_held, role_cap, synthetic_threads, work_s};
-pub use trace::{
-    Call, Header, LIGHT, UNMATCHED, busiest_start, in_window, parse_trace, parse_window,
-    window_load,
-};
+pub use crate::proc::now_ms;
+pub use sim::{Real, burn_main};
+pub use trace::{Call, Header, LIGHT, busiest_start, in_window, parse_trace, parse_window};
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -23,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 
@@ -408,12 +406,6 @@ fn remove(p: &Path) -> anyhow::Result<()> {
         }
         _ => Ok(()),
     }
-}
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
 }
 
 #[cfg(test)]

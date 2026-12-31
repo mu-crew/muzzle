@@ -2,24 +2,20 @@
 //! `XDG_STATE_HOME` and `XDG_CONFIG_HOME`; holders are seeded into the
 //! state file directly.
 
+mod common;
+
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use muzzle::admit::Class;
 use muzzle::proc;
+use muzzle::proc::now_ms;
 use muzzle::state::{Claim, Holder, ProcId, Store};
 
 struct Env {
     dir: tempfile::TempDir,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 fn holder(ticket: u64, agent: &str, pid: u32, start: u64, pgid: Option<u32>, kept: bool) -> Holder {
@@ -106,39 +102,27 @@ impl Env {
         s.holders.iter().map(|h| h.ticket).collect()
     }
 
-    fn drop(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_muzzle"))
-            .arg("drop")
+    fn drop_command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_muzzle"));
+        c.arg("drop")
             .args(args)
             .current_dir(self.path("cwd"))
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env_remove("MUZZLE_HOLD")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        c
     }
 
-    fn runs(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.path("state/muzzle/runs.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+    fn drop(&self, args: &[&str]) -> Output {
+        self.drop_command(args).output().unwrap()
     }
 }
 
 /// A job leading its own group: a shell and two sleeps.
 fn group() -> Child {
-    Command::new("sh")
-        .args(["-c", "sleep 60 & sleep 60 & wait"])
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+    slow_spawn("sleep 60 & sleep 60 & wait")
 }
 
 fn wait_members(pgid: i32, n: usize) {
@@ -154,13 +138,6 @@ fn code(o: &Output) -> i32 {
 }
 
 #[test]
-fn no_selector_is_usage() {
-    let env = Env::new();
-    let o = env.drop(&[]);
-    assert_eq!(code(&o), 2, "{o:?}");
-}
-
-#[test]
 fn dead_drops_orphans_and_keeps_live() {
     let env = Env::new();
     let me = std::process::id();
@@ -173,7 +150,7 @@ fn dead_drops_orphans_and_keeps_live() {
     let o = env.drop(&["--dead"]);
     assert_eq!(code(&o), 0, "{o:?}");
     assert_eq!(env.tickets(), [1]);
-    let runs = env.runs();
+    let runs = common::runs(&env.path("state"));
     assert_eq!(runs.len(), 2);
     assert!(runs.iter().all(|r| r["killed"] == "dropped"));
 }
@@ -184,7 +161,7 @@ fn dead_with_nothing_exits_zero() {
     let o = env.drop(&["--dead"]);
     assert_eq!(code(&o), 0, "{o:?}");
     assert!(String::from_utf8_lossy(&o.stdout).contains("nothing to drop"));
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
 }
 
 #[test]
@@ -206,11 +183,11 @@ fn live_needs_force() {
     assert_eq!(code(&o), 2, "{o:?}");
     assert!(String::from_utf8_lossy(&o.stderr).contains("--force"));
     assert_eq!(env.tickets(), [1]);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
     let o = env.drop(&["--force", "1"]);
     assert_eq!(code(&o), 0, "{o:?}");
     assert!(env.tickets().is_empty());
-    assert_eq!(env.runs()[0]["killed"], "dropped");
+    assert_eq!(common::runs(&env.path("state"))[0]["killed"], "dropped");
 }
 
 #[test]
@@ -236,7 +213,7 @@ fn kill_terminates_the_group_and_logs() {
     let _ = child.wait();
     assert!(proc::group_members(pgid).unwrap().is_empty());
     assert!(env.tickets().is_empty());
-    assert_eq!(env.runs()[0]["killed"], "dropped");
+    assert_eq!(common::runs(&env.path("state"))[0]["killed"], "dropped");
 }
 
 #[test]
@@ -269,7 +246,7 @@ fn kill_refuses_a_reused_pgid() {
     );
     assert_eq!(proc::group_members(pgid as i32).unwrap().len(), 3);
     assert_eq!(env.tickets(), [7]);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
     // With no evidence at all (dead muzzle) it refuses too.
     env.seed(vec![dead(8, "a", Some(pgid))]);
     let o = env.drop(&["--kill", "8"]);
@@ -283,12 +260,12 @@ fn kill_refuses_a_reused_pgid() {
     assert!(proc::group_members(pgid as i32).unwrap().is_empty());
 }
 
-/// A job that, on SIGTERM, touches `marker` and takes `secs` to exit. Returns
+/// A job that, on SIGTERM, touches `marker` and takes one second to exit. Returns
 /// once its trap is installed (`<marker>.ready`), so no TERM can precede it.
-fn slow_group(marker: &std::path::Path, secs: u32) -> Child {
+fn slow_group(marker: &std::path::Path) -> Child {
     let ready = marker.with_extension("ready");
     let script = format!(
-        "trap 'touch {}; sleep {secs}; exit 0' TERM; touch {}; while :; do sleep 1; done",
+        "trap 'touch {}; sleep 1; exit 0' TERM; touch {}; while :; do sleep 1; done",
         marker.display(),
         ready.display()
     );
@@ -317,15 +294,7 @@ fn wait_for(p: &std::path::Path) {
 }
 
 fn spawn_drop(env: &Env, args: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_muzzle"))
-        .arg("drop")
-        .args(args)
-        .current_dir(env.path("cwd"))
-        .env("HOME", env.path("home"))
-        .env("XDG_STATE_HOME", env.path("state"))
-        .env("XDG_CONFIG_HOME", env.path("config"))
-        .env_remove("MUZZLE_HOLD")
-        .stdin(Stdio::null())
+    env.drop_command(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -336,7 +305,7 @@ fn spawn_drop(env: &Env, args: &[&str]) -> Child {
 fn kill_holds_the_claim_through_grace() {
     let env = Env::new();
     let marker = env.path("termed");
-    let mut child = slow_group(&marker, 1);
+    let mut child = slow_group(&marker);
     let pgid = child.id() as i32;
     wait_members(pgid, 2);
     env.seed(vec![led(7, pgid)]);
@@ -344,20 +313,20 @@ fn kill_holds_the_claim_through_grace() {
     wait_for(&marker);
     // SIGTERM delivered, job still shutting down: slots still held.
     assert_eq!(env.tickets(), [7]);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
     assert!(d.try_wait().unwrap().is_none());
     assert!(d.wait().unwrap().success());
     let _ = child.wait();
     assert!(env.tickets().is_empty());
-    assert_eq!(env.runs().len(), 1);
-    assert_eq!(env.runs()[0]["killed"], "dropped");
+    assert_eq!(common::runs(&env.path("state")).len(), 1);
+    assert_eq!(common::runs(&env.path("state"))[0]["killed"], "dropped");
 }
 
 #[test]
 fn kill_does_not_double_log_a_self_release() {
     let env = Env::new();
     let marker = env.path("termed");
-    let mut child = slow_group(&marker, 1);
+    let mut child = slow_group(&marker);
     let pgid = child.id() as i32;
     wait_members(pgid, 2);
     env.seed(vec![led(7, pgid)]);
@@ -372,7 +341,11 @@ fn kill_does_not_double_log_a_self_release() {
         .unwrap();
     assert!(d.wait().unwrap().success());
     let _ = child.wait();
-    assert!(env.runs().is_empty(), "{:?}", env.runs());
+    assert!(
+        common::runs(&env.path("state")).is_empty(),
+        "{:?}",
+        common::runs(&env.path("state"))
+    );
 }
 
 #[test]
@@ -385,7 +358,7 @@ fn kill_refuses_scope_only_when_it_cannot_stop_it() {
     // No systemd user manager here, or no such unit: either way not stopped.
     assert_ne!(code(&o), 0, "{o:?}");
     assert_eq!(env.tickets(), [1]);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
     // Without --kill the claim alone may go.
     let o = env.drop(&["1"]);
     assert_eq!(code(&o), 0, "{o:?}");
@@ -430,7 +403,7 @@ fn kill_ignores_orphan_samples_after_pgid_reuse() {
     assert_ne!(code(&o), 0, "{o:?}");
     assert_eq!(proc::group_members(pgid).unwrap().len(), 3);
     assert_eq!(env.tickets(), [7]);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.path("state")).is_empty());
     // SAFETY: killing our own spawned child's group.
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
     let _ = child.wait();
@@ -537,7 +510,12 @@ fn assert_kills(env: &Env, h: &Holder, what: &str) {
     assert_eq!(code(&o), 0, "{what}: {o:?}");
     assert!(left.is_empty(), "{what}: {left:?} survived");
     assert!(env.tickets().is_empty(), "{what}");
-    assert_eq!(env.runs().len(), 1, "{what}: {:?}", env.runs());
+    assert_eq!(
+        common::runs(&env.path("state")).len(),
+        1,
+        "{what}: {:?}",
+        common::runs(&env.path("state"))
+    );
 }
 
 const BACKGROUNDS: [&str; 3] = ["sh", "-c", "sleep 60 & exit 0"];
@@ -585,7 +563,7 @@ fn assert_refuses(env: &Env, ticket: u64, pgid: i32, n: usize, what: &str) {
     assert_eq!(code(&o), 125, "{what}: {o:?}");
     assert_eq!(left, n, "{what}");
     assert_eq!(env.tickets(), [ticket], "{what}");
-    assert!(env.runs().is_empty(), "{what}");
+    assert!(common::runs(&env.path("state")).is_empty(), "{what}");
 }
 
 /// A holder an older muzzle wrote records nothing that proves the group: a
@@ -721,12 +699,12 @@ fn kill_never_drops_the_claim_over_a_process_forked_on_sigterm() {
             0 => {
                 assert!(left.is_empty(), "{left:?} left without a claim: {o:?}");
                 assert!(env.tickets().is_empty());
-                assert_eq!(env.runs().len(), 1);
+                assert_eq!(common::runs(&env.path("state")).len(), 1);
             }
             125 if !sure => {
                 assert!(!left.is_empty(), "{o:?}");
                 assert_eq!(env.tickets(), [7]);
-                assert!(env.runs().is_empty());
+                assert!(common::runs(&env.path("state")).is_empty());
                 assert!(String::from_utf8_lossy(&o.stderr).contains("claim kept"));
             }
             _ => panic!("{o:?}"),

@@ -2,12 +2,16 @@
 //! test gets a private `XDG_STATE_HOME` and `XDG_CONFIG_HOME`, and a stored
 //! budget of 4 slots (D17a) seeded into `state.json`.
 
+mod common;
+
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use muzzle::state::{Budget, State, Store};
+use common::eventually;
+use muzzle::proc::now_ms;
+use muzzle::state::{State, Store};
 use serde_json::Value;
 
 const BUDGET: u32 = 4;
@@ -51,16 +55,7 @@ impl Env {
         }
         std::fs::write(env.config.join("muzzle/config.toml"), config).unwrap();
         let store = env.store();
-        store
-            .update(now_ms(), |s| {
-                s.budget = Some(Budget {
-                    budget: BUDGET,
-                    cores: BUDGET + 2,
-                    ram_per_slot: RAM_PER_SLOT,
-                });
-                Ok(())
-            })
-            .unwrap();
+        common::seed_budget(&store, BUDGET, RAM_PER_SLOT);
         env
     }
 
@@ -70,14 +65,6 @@ impl Env {
 
     fn state(&self) -> State {
         self.store().read().unwrap()
-    }
-
-    fn runs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.state.join("muzzle/runs.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
     }
 
     /// Rewrite the config with a top-level `slots =` (D17a).
@@ -111,21 +98,8 @@ impl Env {
     }
 
     fn under(&self, program: &str) -> Command {
-        let mut c = Command::new(program);
-        c.env("XDG_STATE_HOME", &self.state)
-            .env("XDG_CONFIG_HOME", &self.config)
-            .env("MUZZLE_UNIT_PREFIX", &self.units)
-            // A test run under muzzle must not read as nested.
-            .env_remove("MUZZLE_HOLD")
-            .env_remove("MUZZLE_CLASS")
-            .env_remove("MU_MANAGED_AGENT")
-            .env_remove("MU_AGENT_NAME")
-            // G2 reads the pane as caller identity; G5 reads the timeout.
-            .env_remove("TMUX_PANE")
-            .env_remove("MUZZLE_QUEUE_TIMEOUT")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut c = common::run_command(program, &self.state, &self.config, &self.units);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
         c
     }
 
@@ -169,6 +143,7 @@ fn loaded_units(prefix: &str) -> Vec<String> {
         .args(["--no-legend", &format!("{prefix}-*")])
         .output()
         .unwrap();
+    assert!(out.status.success(), "systemctl list-units failed: {out:?}");
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| l.split_whitespace().next().map(str::to_string))
@@ -178,24 +153,6 @@ fn loaded_units(prefix: &str) -> Vec<String> {
 fn next_env() -> u32 {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn eventually(within: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    f()
 }
 
 fn kill(pid: i32, sig: i32) {
@@ -262,11 +219,12 @@ fn ps_comm(pid: i32) -> Option<String> {
         .args(["-o", "args=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let first = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()?
-        .to_string();
-    Some(first.rsplit('/').next().unwrap_or("").to_string())
+    if !out.status.success() {
+        return None;
+    }
+    let args = String::from_utf8_lossy(&out.stdout);
+    let first = args.split_whitespace().next()?;
+    Some(first.rsplit('/').next()?.to_string())
 }
 
 fn waiters(env: &Env) -> usize {
@@ -279,6 +237,7 @@ fn group_empty(pgid: i32) -> bool {
         .args(["-A", "-o", "pgid="])
         .output()
         .unwrap();
+    assert!(out.status.success(), "ps -A failed: {out:?}");
     !String::from_utf8_lossy(&out.stdout)
         .lines()
         .any(|l| l.trim().parse() == Ok(pgid))
@@ -310,7 +269,7 @@ fn twenty_concurrent_mixed_claims_never_exceed_the_budget() {
         assert!(c.wait().unwrap().success());
     }
     assert!(max_held > 1, "never ran two at once (max {max_held})");
-    assert_eq!(env.runs().len(), 20);
+    assert_eq!(common::runs(&env.state).len(), 20);
     let s = env.state();
     assert!(s.holders.is_empty() && s.waiters.is_empty());
 }
@@ -371,7 +330,7 @@ fn sigkill_of_the_whole_group_kills_the_job_and_frees_the_slots() {
         killed.elapsed()
     );
     assert!(eventually(Duration::from_secs(2), || group_empty(pgid)));
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs[0]["killed"], "holder");
     assert_eq!(runs[0]["slots"], 4);
 }
@@ -418,7 +377,7 @@ fn a_late_prune_records_the_holders_life_not_the_prune_delay() {
     std::thread::sleep(Duration::from_millis(4000));
     let out = env.cmd(&["--slots", "1", "--", "true"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     let r = runs.iter().find(|r| r["killed"] == "holder").unwrap();
     let ran = r["ran_s"].as_f64().unwrap();
     // The old bug recorded life + 4 s. Both ends are ms on one clock, and
@@ -482,7 +441,7 @@ fn sigkill_of_only_the_muzzle_keeps_the_slots_until_the_group_exits() {
     assert!(
         next.try_wait().unwrap().is_none(),
         "admitted while the job ran: {:?}",
-        env.runs()
+        common::runs(&env.state)
     );
     assert!(
         wait_for(&mut next, Duration::from_secs(4))
@@ -490,7 +449,7 @@ fn sigkill_of_only_the_muzzle_keeps_the_slots_until_the_group_exits() {
             .success()
     );
     assert!(started.elapsed() >= Duration::from_millis(1800));
-    assert_eq!(env.runs()[0]["killed"], "holder");
+    assert_eq!(common::runs(&env.state)[0]["killed"], "holder");
 }
 
 #[test]
@@ -510,11 +469,11 @@ fn background_child_hands_off_to_a_keeper() {
     assert_eq!(s.held(), 2, "keeper holds the slots");
     assert!(s.holders[0].kept);
     assert_ne!(s.holders[0].pid, caller.id(), "the keeper took the entry");
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.state).is_empty());
 
     assert!(eventually(Duration::from_secs(5), || env.state().held() == 0));
     assert!(started.elapsed() >= Duration::from_millis(1800));
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["kept"], true);
     assert_eq!(runs[0]["exit"], 0);
@@ -533,7 +492,7 @@ fn a_run_counts_the_processes_of_its_group() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(env.runs()[0]["procs"], 3, "sh and two sleeps");
+    assert_eq!(common::runs(&env.state)[0]["procs"], 3, "sh and two sleeps");
 }
 
 /// L1: a process started in --run-timeout's grace counts, as the grace
@@ -556,7 +515,7 @@ fn a_run_counts_processes_started_in_the_term_grace() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(124), "{out:?}");
-    let r = &env.runs()[0];
+    let r = &common::runs(&env.state)[0];
     assert_eq!(r["procs"], 4, "two bashes, then the trap's sleeps: {r}");
 }
 
@@ -590,7 +549,7 @@ fn a_failing_report_after_the_handoff_leaves_the_keeper_its_claim() {
     assert_eq!(s.held(), 2, "the keeper still holds the slots: {s:?}");
     assert!(s.holders[0].kept);
     assert!(eventually(Duration::from_secs(5), || env.state().held() == 0));
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0]["kept"], true);
     assert_eq!(runs[0]["exit"], 3);
@@ -679,7 +638,7 @@ fn keeper_survives_a_group_kill_and_releases_when_the_group_empties() {
         "{:?}",
         killed.elapsed()
     );
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["kept"], true);
     assert_eq!(
@@ -711,7 +670,7 @@ fn oom_kill_is_recorded_on_linux() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(137), "{out:?}");
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs[0]["killed"], "oom", "{}", runs[0]);
     assert_eq!(runs[0]["enforced"], true);
     assert!(
@@ -742,7 +701,12 @@ fn oom_kill_is_recorded_when_the_top_survives_term() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    assert_eq!(env.runs()[0]["killed"], "oom", "{}", env.runs()[0]);
+    assert_eq!(
+        common::runs(&env.state)[0]["killed"],
+        "oom",
+        "{}",
+        common::runs(&env.state)[0]
+    );
 }
 
 /// pi on Esc can SIGKILL the group while systemd-run is still setting up
@@ -781,7 +745,7 @@ fn nested_run_through_ancestry_starts_at_once() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "inner\n");
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1, "nested runs are not logged");
     // P12: the outer line, which carries the nested run's load, has them.
     assert_eq!(runs[0]["held"], 0, "{}", runs[0]);
@@ -828,11 +792,7 @@ fn without_muzzle_hold_the_detached_run_queues() {
 #[test]
 fn stale_muzzle_hold_queues_normally() {
     let env = Env::new();
-    let report = env.file("first.json");
-    let out = env
-        .cmd(&["--report", report.to_str().unwrap(), "--", "true"])
-        .output()
-        .unwrap();
+    let out = env.cmd(&["--", "true"]).output().unwrap();
     assert!(out.status.success());
     let mut hog = env.hog("30");
     // Ticket 1 finished: its token names a dead holder.
@@ -951,7 +911,10 @@ fn run_timeout_counts_from_admission() {
     assert!((0.9..2.0).contains(&ran), "{r}");
     assert!(r["waited_s"].as_f64().unwrap() >= 1.0, "{r}");
     assert_eq!(r["exit"], 124);
-    assert_eq!(env.runs().last().unwrap()["killed"], "timeout");
+    assert_eq!(
+        common::runs(&env.state).last().unwrap()["killed"],
+        "timeout"
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("muzzle: admitted after "), "{err}");
     hog.wait().unwrap();
@@ -987,7 +950,7 @@ fn run_timeout_gives_children_the_term_grace() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(env.runs()[0]["killed"], "timeout");
+    assert_eq!(common::runs(&env.state)[0]["killed"], "timeout");
 }
 
 #[test]
@@ -1013,7 +976,7 @@ fn run_timeout_escalates_to_sigkill_after_the_grace() {
     // the spawn, so startup and release on a loaded host stay out of it
     // (low_escalation_bound_18_s_no_longer_pins: 10.64 s over 5 runs at
     // load ~3.5). 2 s of slack still fails a 12.5 s grace.
-    let r = &env.runs()[0];
+    let r = &common::runs(&env.state)[0];
     let ran = r["ran_s"].as_f64().unwrap();
     assert!((10.4..12.5).contains(&ran), "{r}");
     assert_eq!(r["killed"], "timeout");
@@ -1086,7 +1049,7 @@ fn an_unknown_rule_warns_and_still_runs() {
             )),
             "{err}"
         );
-        assert_eq!(env.runs().pop().unwrap()["slots"], n);
+        assert_eq!(common::runs(&env.state).pop().unwrap()["slots"], n);
     }
     let out = env.cmd(&["--rule", "gate", "--", "true"]).output().unwrap();
     assert!(
@@ -1128,7 +1091,7 @@ fn rule_class_resolves_at_the_cwd_then_anywhere() {
             "{out:?}"
         );
         assert_eq!(
-            env.runs().pop().unwrap()["class"],
+            common::runs(&env.state).pop().unwrap()["class"],
             class,
             "{rule} in {cwd:?}"
         );
@@ -1147,7 +1110,7 @@ fn a_run_appends_its_line_to_runs_jsonl() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1);
     let r = &runs[0];
     for key in [
@@ -1211,7 +1174,7 @@ fn held_counts_the_other_holders_at_admission() {
     assert!(out.status.success(), "{out:?}");
     kill(other.id() as i32, libc::SIGTERM);
     other.wait().unwrap();
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     let mine = runs.iter().find(|r| r["slots"] == 2).unwrap();
     assert_eq!(mine["held"], 1, "{mine}");
 }
@@ -1247,7 +1210,9 @@ fn runs_record_the_repo_main_checkout() {
     let outside = env.file("outside");
     std::fs::create_dir_all(&outside).unwrap();
     let report = env.file("r.json");
-    for dir in [&main, &wt, &outside] {
+    let want = main.canonicalize().unwrap();
+    let repo = Value::from(want.to_str().unwrap());
+    for (dir, expected) in [(&main, &repo), (&wt, &repo), (&outside, &Value::Null)] {
         let out = env
             .cmd(&["--report", report.to_str().unwrap(), "--", "true"])
             .current_dir(dir)
@@ -1255,20 +1220,13 @@ fn runs_record_the_repo_main_checkout() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let r: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
-        assert!(r.get("repo").is_some(), "{r}");
+        assert_eq!(r.get("repo"), Some(expected), "{r}");
     }
-    let want = main.canonicalize().unwrap();
-    let repos: Vec<Value> = env.runs().iter().map(|r| r["repo"].clone()).collect();
-    assert_eq!(
-        repos,
-        vec![
-            Value::from(want.to_str().unwrap()),
-            Value::from(want.to_str().unwrap()),
-            Value::Null,
-        ]
-    );
-    let r: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
-    assert_eq!(r["repo"], Value::Null, "{r}");
+    let repos: Vec<Value> = common::runs(&env.state)
+        .into_iter()
+        .map(|r| r["repo"].clone())
+        .collect();
+    assert_eq!(repos, [repo.clone(), repo, Value::Null]);
 }
 
 #[test]
@@ -1299,7 +1257,7 @@ fn exit_codes() {
     kill(c.id() as i32, libc::SIGTERM);
     let s = wait_for(&mut c, Duration::from_secs(3)).unwrap();
     assert_eq!((s.code(), s.signal()), (Some(143), None));
-    let last = env.runs().pop().unwrap();
+    let last = common::runs(&env.state).pop().unwrap();
     assert_eq!(
         (&last["killed"], &last["exit"]),
         (&"signal".into(), &143.into())
@@ -1447,7 +1405,7 @@ fn a_container_run_is_recorded_as_not_enforced() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let r = &env.runs()[0];
+    let r = &common::runs(&env.state)[0];
     assert_eq!(r["enforced"], false, "{r}");
     assert_eq!(r["enforced_reason"], "container", "{r}");
     // The scope saw only podman and conmon: no figures rather than wrong ones.
@@ -1469,7 +1427,12 @@ fn a_container_run_is_recorded_as_not_enforced() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(env.runs()[1].get("enforced_reason").unwrap().is_null());
+    assert!(
+        common::runs(&env.state)[1]
+            .get("enforced_reason")
+            .unwrap()
+            .is_null()
+    );
     let rep: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
     assert!(rep.get("enforced_reason").is_none(), "{rep}");
 }
@@ -1507,7 +1470,7 @@ fn group_kill_of_a_container_gate_holds_the_slots_until_its_scope_empties() {
     assert!(
         next.try_wait().unwrap().is_none(),
         "admitted while the container job ran: {:?}",
-        env.runs()
+        common::runs(&env.state)
     );
     let status = muzzle_status(&env);
     assert_eq!(status["held"], 4, "{status}");
@@ -1519,7 +1482,7 @@ fn group_kill_of_a_container_gate_holds_the_slots_until_its_scope_empties() {
             .success()
     );
     assert!(started.elapsed() >= Duration::from_millis(2800));
-    let r = &env.runs()[0];
+    let r = &common::runs(&env.state)[0];
     assert_eq!(r["killed"], "holder", "{r}");
     assert_eq!(r["enforced_reason"], "container", "{r}");
 }
@@ -1593,7 +1556,7 @@ fn container_job_outlives_a_graceful_stop(stop: &str) {
     assert!(
         next.try_wait().unwrap().is_none(),
         "admitted while the container job ran: {:?}",
-        env.runs()
+        common::runs(&env.state)
     );
     let status = muzzle_status(&env);
     assert_eq!(status["held"], 4, "{status}");
@@ -1606,7 +1569,7 @@ fn container_job_outlives_a_graceful_stop(stop: &str) {
             .success()
     );
     assert!(started.elapsed() >= Duration::from_millis(2000));
-    let r = &env.runs()[0];
+    let r = &common::runs(&env.state)[0];
     assert_eq!(r["enforced_reason"], "container", "{r}");
     assert_eq!(r["kept"], true, "{r}");
     if stop == "timeout" {
@@ -1841,7 +1804,7 @@ fn a_non_leader_job_stopped_for_the_terminal_is_ended_and_frees_its_slots() {
     assert!(text.contains("again:hello"), "{text:?}");
     assert_eq!(status.map(|s| s.code()), Some(Some(0)), "{text:?}");
     assert_eq!(env.state().held(), 0);
-    let last = env.runs().pop().unwrap();
+    let last = common::runs(&env.state).pop().unwrap();
     assert_eq!(
         (&last["killed"], &last["exit"]),
         (&"signal".into(), &ttin.into())
@@ -2143,7 +2106,7 @@ fn a_non_leader_job_stopped_setting_up_the_terminal_is_ended() {
     );
     assert!(!text.contains("set\r\n"), "{text:?}");
     assert_eq!(env.state().held(), 0);
-    let last = env.runs().pop().unwrap();
+    let last = common::runs(&env.state).pop().unwrap();
     assert_eq!(
         (&last["killed"], &last["exit"]),
         (&"signal".into(), &ttou.into())

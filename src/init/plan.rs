@@ -5,29 +5,15 @@ use serde::Serialize;
 
 use super::json::{Json, Object};
 
-/// How a settings file nests its handlers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shape {
-    /// Claude Code's `hooks.<Event>[].hooks[]`, each group with a
-    /// `matcher`. Codex and Muse Code's settings use it too.
-    Grouped,
-    /// cursor-agent's `hooks.<event>[]`, handlers directly, beside a
-    /// top-level `version`.
-    Flat,
-}
-
 /// One harness's muzzle entry: the snippets in `docs/harnesses/`, which
 /// `tests/init.rs` checks a fresh `init` against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Target {
     /// The harness name, as murmur's and mu's `init` spell it.
     pub harness: &'static str,
-    pub shape: Shape,
     pub event: &'static str,
-    /// The shell tool's name, as a matcher: the group's (grouped shape) or
-    /// the handler's own (flat shape). cursor-agent's is an unanchored
-    /// regex, so `^Shell$` keeps `WriteShellStdin` out.
-    pub matcher: Option<&'static str>,
+    /// The shell tool's name, as a group matcher.
+    pub matcher: &'static str,
     pub command: &'static str,
     /// Fields a new handler gets beside `type` and `command`. Cosmetic, so
     /// never required of an existing one.
@@ -39,33 +25,29 @@ pub struct Target {
 pub const TARGETS: [Target; 4] = [
     Target {
         harness: "claude",
-        shape: Shape::Grouped,
         event: "PreToolUse",
-        matcher: Some("Bash"),
+        matcher: "Bash",
         command: "muzzle hook claude",
         extra: &[],
     },
     Target {
         harness: "codex",
-        shape: Shape::Grouped,
         event: "PreToolUse",
-        matcher: Some("^Bash$"),
+        matcher: "^Bash$",
         command: "muzzle hook codex",
         extra: &[("statusMessage", "muzzle: matching the command")],
     },
     Target {
         harness: "grok",
-        shape: Shape::Grouped,
         event: "PreToolUse",
-        matcher: Some("Bash"),
+        matcher: "Bash",
         command: "muzzle hook grok",
         extra: &[],
     },
     Target {
         harness: "muse",
-        shape: Shape::Grouped,
         event: "PreToolUse",
-        matcher: Some("bash"),
+        matcher: "bash",
         command: "muzzle hook claude",
         extra: &[],
     },
@@ -102,12 +84,11 @@ pub fn is_muzzle_hook(command: &str) -> bool {
 }
 
 /// Remove from `list` every muzzle handler but the one `init` would keep,
-/// and fix that one in place. `matcher` is the group's (grouped shape);
-/// `None` for the flat shape, where each handler carries its own.
+/// and fix that one in place.
 fn sweep(
     t: &Target,
     event: &str,
-    matcher: Option<Option<&str>>,
+    matcher: Option<&str>,
     list: &mut Vec<Json>,
     kept: &mut bool,
     plan: &mut Plan,
@@ -132,23 +113,18 @@ fn sweep(
             None => true,
             Some(t) => t.as_str() == Some("command"),
         };
-        let own = handler.get("matcher").and_then(Json::as_str);
-        let matched = match matcher {
-            Some(m) => m == t.matcher,
-            None => own == t.matcher,
-        };
         let usable = event == t.event
             && !*kept
             && command == t.command
-            && matched
-            && (t.shape == Shape::Flat || typed);
+            && matcher == Some(t.matcher)
+            && typed;
         if !usable {
             plan.removed.push(format!("{event}: {command}"));
             list.remove(i);
             continue;
         }
         *kept = true;
-        if t.shape == Shape::Grouped && handler.get("type").is_none() {
+        if handler.get("type").is_none() {
             handler.insert("type", Json::str("command"));
             plan.fixed.push(format!("{event}: type"));
         }
@@ -165,33 +141,19 @@ fn sweep(
     }
 }
 
-/// The handler (and, grouped, the group) `init` appends.
+/// The group containing the handler that `init` appends.
 fn new_entry(t: &Target) -> Json {
-    match t.shape {
-        Shape::Flat => {
-            let mut handler = Object::new();
-            if let Some(m) = t.matcher {
-                handler.insert("matcher", Json::str(m));
-            }
-            handler.insert("command", Json::str(t.command));
-            Json::Object(handler)
-        }
-        Shape::Grouped => {
-            let mut handler = Object::from_pairs(vec![
-                ("type", Json::str("command")),
-                ("command", Json::str(t.command)),
-            ]);
-            for (k, v) in t.extra {
-                handler.insert(k, Json::str(v));
-            }
-            let mut group = Object::new();
-            if let Some(m) = t.matcher {
-                group.insert("matcher", Json::str(m));
-            }
-            group.insert("hooks", Json::Array(vec![Json::Object(handler)]));
-            Json::Object(group)
-        }
+    let mut handler = Object::from_pairs(vec![
+        ("type", Json::str("command")),
+        ("command", Json::str(t.command)),
+    ]);
+    for (k, v) in t.extra {
+        handler.insert(k, Json::str(v));
     }
+    Json::Object(Object::from_pairs(vec![
+        ("matcher", Json::str(t.matcher)),
+        ("hooks", Json::Array(vec![Json::Object(handler)])),
+    ]))
 }
 
 /// Bring `root`, one parsed settings file, in line with muzzle's entry, in
@@ -204,7 +166,7 @@ fn new_entry(t: &Target) -> Json {
 /// other muzzle handler is removed: a duplicate, an older form, one under
 /// another matcher or on another event. A group or event list that held
 /// only muzzle handlers goes with them. Without a kept handler a new group
-/// (or entry) is appended to the event's list. Nothing else is touched.
+/// is appended to the event's list. Nothing else is touched.
 pub fn plan(t: &Target, root: &mut Object) -> Result<Plan, String> {
     let mut plan = Plan::default();
     let mut hooks = match root.get("hooks") {
@@ -224,34 +186,28 @@ pub fn plan(t: &Target, root: &mut Object) -> Result<Plan, String> {
             continue;
         };
         let before = plan.removed.len();
-        match t.shape {
-            Shape::Flat => sweep(t, &event, None, entries, &mut kept, &mut plan),
-            Shape::Grouped => {
-                let mut i = 0;
-                while i < entries.len() {
-                    let mut emptied = false;
-                    if let Json::Object(group) = &mut entries[i] {
-                        // A missing matcher matches every tool, so it
-                        // is never muzzle's: `None` equals no target's.
-                        let matcher = group
-                            .get("matcher")
-                            .and_then(Json::as_str)
-                            .map(String::from);
-                        if let Some(Json::Array(list)) = group.get_mut("hooks") {
-                            let had = list.len();
-                            let m = Some(matcher.as_deref());
-                            sweep(t, &event, m, list, &mut kept, &mut plan);
-                            // One muzzle emptied goes too; one already
-                            // empty is not muzzle's.
-                            emptied = had > 0 && list.is_empty();
-                        }
-                    }
-                    if emptied {
-                        entries.remove(i);
-                    } else {
-                        i += 1;
-                    }
+        let mut i = 0;
+        while i < entries.len() {
+            let mut emptied = false;
+            if let Json::Object(group) = &mut entries[i] {
+                // A missing matcher matches every tool, so it
+                // is never muzzle's.
+                let matcher = group
+                    .get("matcher")
+                    .and_then(Json::as_str)
+                    .map(String::from);
+                if let Some(Json::Array(list)) = group.get_mut("hooks") {
+                    let had = list.len();
+                    sweep(t, &event, matcher.as_deref(), list, &mut kept, &mut plan);
+                    // One muzzle emptied goes too; one already
+                    // empty is not muzzle's.
+                    emptied = had > 0 && list.is_empty();
                 }
+            }
+            if emptied {
+                entries.remove(i);
+            } else {
+                i += 1;
             }
         }
         if entries.is_empty() && plan.removed.len() > before {
@@ -266,17 +222,6 @@ pub fn plan(t: &Target, root: &mut Object) -> Result<Plan, String> {
         plan.added.push(t.event.to_string());
     }
     if plan.changed() {
-        // cursor-agent reads no hook file without its schema version; a new
-        // file gets it first, as the snippet has it.
-        if t.shape == Shape::Flat && !root.contains_key("version") {
-            let mut fresh = Object::from_pairs(vec![("version", Json::Number(1.into()))]);
-            for k in root.keys() {
-                if let Some(v) = root.get(&k) {
-                    fresh.insert(&k, v.clone());
-                }
-            }
-            *root = fresh;
-        }
         root.insert("hooks", Json::Object(hooks));
     }
     Ok(plan)

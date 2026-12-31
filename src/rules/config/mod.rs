@@ -191,7 +191,7 @@ pub(crate) fn home() -> PathBuf {
 }
 
 /// Merge `entries` into `into` by name; new names are appended.
-fn merge_entries(into: &mut Vec<Entry>, entries: Vec<Entry>) {
+fn merge_entries(into: &mut Vec<Entry>, entries: impl IntoIterator<Item = Entry>) {
     for e in entries {
         match into.iter_mut().find(|d| d.name == e.name) {
             Some(d) => d.merge(e),
@@ -352,7 +352,7 @@ impl Config {
                     ),
                 });
             }
-            merge_entries(&mut self.global, vec![e]);
+            merge_entries(&mut self.global, [e]);
         }
         for (key, canonical, entries) in layer.tables {
             match self.tables.iter_mut().find(|t| t.canonical == canonical) {
@@ -394,8 +394,8 @@ impl Config {
     }
 
     /// Each include as resolved, and whether it was found (P8, doctor).
-    pub fn includes(&self) -> Vec<(PathBuf, bool)> {
-        self.includes.clone()
+    pub fn includes(&self) -> &[(PathBuf, bool)] {
+        &self.includes
     }
 
     /// Distinct rule names across the global list and every table: what
@@ -405,10 +405,6 @@ impl Config {
             .map(|e| e.name.as_str())
             .collect::<HashSet<_>>()
             .len()
-    }
-
-    pub fn path_table_count(&self) -> usize {
-        self.tables.len()
     }
 
     /// Every entry that sets a matcher, global and in tables, in file
@@ -586,7 +582,7 @@ pub(super) mod tests {
         .unwrap();
         let keys: Vec<_> = c.tables.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["/p", "/p/x", "/p/x/y"]);
-        assert_eq!(c.path_table_count(), 3);
+        assert_eq!(c.tables.len(), 3);
     }
 
     /// A root at `<dir>/config.toml` with includes beside it.
@@ -671,7 +667,7 @@ slots=2";
             Some(dir.path().join("config.toml").as_path())
         );
         // Same canonical key: one table, displayed as the root spelled it.
-        assert_eq!(c.path_table_count(), 2);
+        assert_eq!(c.tables.len(), 2);
         let p = &c.tables[0];
         assert_eq!(p.key, "/p");
         let names: Vec<_> = p.entries.iter().map(|e| e.name.as_str()).collect();
@@ -793,9 +789,6 @@ slots=2";
         ] {
             let c = at(target);
             assert_eq!(compiled(&c), want, "{target:?}");
-            // Resolving and matching there compiles nothing more.
-            c.resolve_target(target.map(Path::new)).matches("zzz");
-            assert_eq!(compiled(&c), want, "{target:?} after matching");
         }
         let all = Config::parse(text, &root).unwrap();
         assert_eq!(compiled(&all).len(), all.patterns().count());

@@ -41,7 +41,7 @@ use crate::state::RunRecord;
 
 pub const LIVE: &str = "runs.jsonl";
 /// P11: a busy month rotates once the live file passes this, so it can't
-/// grow without bound. Doctor warns above it: rotation is failing.
+/// grow without bound. Doctor warns above twice this size.
 pub const LIVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// P11: doctor warns once the archives pass this.
 pub const ARCHIVES_WARN_BYTES: u64 = 256 * 1024 * 1024;
@@ -217,28 +217,27 @@ fn line_month(line: &str) -> Option<String> {
     month_start(m).is_some().then(|| m.to_string())
 }
 
-/// Unix seconds at the start of month `YYYY-MM`, UTC.
-fn month_start(m: &str) -> Option<f64> {
+fn month_date(m: &str) -> Option<jiff::civil::Date> {
     let (y, mo) = m.split_once('-')?;
     if y.len() != 4 || mo.len() != 2 {
         return None;
     }
-    let date = jiff::civil::Date::new(y.parse().ok()?, mo.parse().ok()?, 1).ok()?;
+    jiff::civil::Date::new(y.parse().ok()?, mo.parse().ok()?, 1).ok()
+}
+
+fn utc_seconds(date: jiff::civil::Date) -> Option<f64> {
     let ts = date.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
     Some(ts.as_second() as f64)
 }
 
-/// `[start, end)` of month `YYYY-MM` in Unix seconds.
-fn month_span(m: &str) -> Option<(f64, f64)> {
-    let start = month_start(m)?;
-    let (y, mo) = m.split_once('-')?;
-    let (y, mo): (i32, u32) = (y.parse().ok()?, mo.parse().ok()?);
-    let next = if mo == 12 {
-        format!("{:04}-01", y + 1)
-    } else {
-        format!("{y:04}-{:02}", mo + 1)
-    };
-    Some((start, month_start(&next)?))
+/// Unix seconds at the start of month `YYYY-MM`, UTC.
+fn month_start(m: &str) -> Option<f64> {
+    utc_seconds(month_date(m)?)
+}
+
+/// Unix seconds at the exclusive end of month `YYYY-MM`, UTC.
+fn month_end(m: &str) -> Option<f64> {
+    utc_seconds(month_date(m)?.last_of_month().tomorrow().ok()?)
 }
 
 /// The archives in `dir` as `(month, suffix, path)`, oldest first.
@@ -305,9 +304,7 @@ pub fn read(dir: &Path, period: Option<(f64, f64)>) -> anyhow::Result<String> {
     for ((month, _, path), next) in list.iter().zip(nexts) {
         if let Some((since, until)) = period {
             let start = month_start(month).unwrap_or(f64::NEG_INFINITY);
-            let end = next
-                .and_then(|n| month_span(&n))
-                .map_or(f64::INFINITY, |(_, e)| e);
+            let end = next.and_then(|n| month_end(&n)).unwrap_or(f64::INFINITY);
             if start >= until || since >= end {
                 continue;
             }
@@ -730,7 +727,7 @@ mod tests {
     #[test]
     fn months_and_names() {
         assert_eq!(
-            month_span("2026-12").unwrap().1,
+            month_end("2026-12").unwrap(),
             month_start("2027-01").unwrap()
         );
         assert_eq!(month_start("2026-13"), None);

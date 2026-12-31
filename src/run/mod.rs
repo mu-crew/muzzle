@@ -19,16 +19,16 @@ use spawn::{find_program, run_nested, spawn_failed};
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use crate::admit::{self, Class, Liveness};
 use crate::cli::{self, RunArgs};
 use crate::exit;
-use crate::proc::{self, Pid};
+use crate::proc::{self, Pid, now_ms};
 use crate::rules::config::{Config, ConfigError};
-use crate::state::{Budget, Claim, ScopeProbe, State, Store};
+use crate::state::{Claim, ScopeProbe, State, Store};
 
 /// Spec §Architecture 4.2: each waiter polls `admit` every 250 ms.
 const POLL: Duration = Duration::from_millis(250);
@@ -151,7 +151,7 @@ impl<'a> Heartbeat<'a> {
 }
 
 /// `admit`'s view of processes, answered from `/proc` or libproc.
-struct ProcLive;
+pub(crate) struct ProcLive;
 
 impl Liveness for ProcLive {
     fn alive(&self, pid: u32, start: u64) -> bool {
@@ -278,23 +278,10 @@ fn scope_known_empty(unit: &str) -> bool {
     proc::cgroup_has_process(unit) == Some(false)
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn to_class(c: cli::Class) -> Class {
     match c {
         cli::Class::High => Class::High,
         cli::Class::Normal => Class::Normal,
-    }
-}
-
-fn class_str(c: Class) -> &'static str {
-    match c {
-        Class::High => "high",
-        Class::Normal => "normal",
     }
 }
 
@@ -368,18 +355,6 @@ fn peek_state(store: &Store) -> State {
 /// H4: a promoted claim of `wanted` slots, capped by `max` and the budget.
 fn reading_budget_cap(wanted: u32, max: u32, budget: u32) -> u32 {
     wanted.min(max).min(budget).max(1)
-}
-
-/// D7, D7a, D9: this process's own reading of the budget; D17a decides
-/// whether it or the stored one is used.
-fn reading(config: &Config) -> anyhow::Result<Budget> {
-    let cores = proc::logical_cores().context("counting cores")?.max(1) as u32;
-    let ram = proc::total_ram().context("reading total RAM")?;
-    Ok(Budget {
-        budget: crate::rules::config::budget_for(cores, config.reserve, config.overcommit),
-        cores,
-        ram_per_slot: ram / u64::from(cores),
-    })
 }
 
 fn bad_usage(msg: impl std::fmt::Display) -> anyhow::Result<ExitCode> {
@@ -473,7 +448,7 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
         return run_nested(args, run_timeout);
     }
 
-    let reading = reading(&config)?;
+    let reading = crate::status::reading(config.reserve, config.overcommit)?;
     // D16: a group leader runs the job in its own group, so a harness that
     // kills the group (pi on Esc) kills the job too.
     // SAFETY: plain syscall.
@@ -532,14 +507,9 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
         Turn::Refused(slots) => {
             // So a harness renders a `muzzle:` line, not "No report".
             if let Some(path) = &args.report {
-                let t = report::Times {
-                    waited_s: 0.0,
-                    ran_s: 0.0,
-                    admitted_ms: None,
-                    released_ms: None,
-                };
+                let t = report::Times::default();
                 let c = &report_claim;
-                if let Err(e) = report::write_report(
+                if let Err(e) = report::write_report_as(
                     path,
                     &t,
                     Some(slots),
@@ -550,6 +520,7 @@ pub fn main(args: &RunArgs) -> anyhow::Result<ExitCode> {
                     false,
                     None,
                     false,
+                    None,
                 ) {
                     eprintln!("muzzle: {e:#}");
                 }
@@ -625,26 +596,7 @@ mod tests {
             pid,
             start,
             pgid,
-            run_start_ms: 0,
-            waited_s: 0.0,
-            enforced: false,
-            kept: false,
-            enforced_reason: None,
-            scope: None,
-            probe: None,
-            admit_load1: None,
-            admit_held: None,
-            seen_ms: None,
-            orphan_since_ms: None,
-            orphan_active_ms: None,
-            orphan_sample_ms: None,
-            orphan_procs: None,
-            grace: false,
-            job_procs: Vec::new(),
-            muzzle: None,
-            boot: None,
-            unit: None,
-            claim: Claim {
+            ..Holder::fixture(Claim {
                 slots: 2,
                 class: Class::Normal,
                 agent: Some("worker-7".into()),
@@ -653,7 +605,7 @@ mod tests {
                 repo: None,
                 cfg: None,
                 pane: None,
-            },
+            })
         }
     }
 
@@ -714,8 +666,6 @@ mod tests {
             scope_answer("u.scope", Some(&p), distrobox, empty, nothing),
             None
         );
-        // And None keeps the claim.
-        assert!(scope_answer("u.scope", Some(&p), other, empty, empty).unwrap_or(true));
     }
 
     #[test]

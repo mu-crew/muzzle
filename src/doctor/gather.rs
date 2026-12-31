@@ -55,20 +55,16 @@ fn summarize_runs(dir: &Path, recent: &str) -> (Option<RunsLog>, Vec<String>) {
             && run.rec.enforced_reason == Some(EnforcedReason::Container)
             && let Some(rule) = run.rec.rule
         {
-            containers.push((run.end, rule));
+            containers.push(rule);
         }
     }
-    containers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let log = RunsLog {
         bytes: bytes.unwrap_or(0),
         lines,
         oldest: oldest.map(Cow::into_owned),
         newest: newest.map(Cow::into_owned),
     };
-    (
-        Some(log),
-        containers.into_iter().map(|(_, rule)| rule).collect(),
-    )
+    (Some(log), containers)
 }
 
 /// A file can be created in `dir`. The probe file is removed again.
@@ -158,19 +154,13 @@ fn pi_loads(p: &Path) -> bool {
     }
 }
 
-fn env_dir(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
 /// Where each harness keeps its config, globally under `home` and for the
 /// project at `cwd`. `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and
 /// `PI_CODING_AGENT_DIR` move the global ones, as they do for the harness.
 pub fn harnesses(home: &Path, cwd: &Path) -> Harnesses {
-    let claude = env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
-    let codex = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-    let pi = env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi/agent"));
+    let claude = crate::init::env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+    let codex = crate::init::env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let pi = crate::init::env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi/agent"));
     let keep = |paths: Vec<PathBuf>, f: fn(&Path) -> bool| -> Vec<PathBuf> {
         paths.into_iter().filter(|p| f(p)).collect()
     };
@@ -236,8 +226,8 @@ fn same_includes(config_path: &Path, default: &Path) -> bool {
     let includes = |p: &Path| {
         Config::parse(&text, p).map(|c| {
             c.includes()
-                .into_iter()
-                .map(|(p, _)| canonical_prefix(&p))
+                .iter()
+                .map(|(p, _)| canonical_prefix(p))
                 .collect::<Vec<_>>()
         })
     };
@@ -263,12 +253,9 @@ pub(super) fn gather() -> Facts {
         // The directory error already covers the file.
         Err(e) => (PathBuf::from("?"), Err(format!("{e:#}")), Ok(()), None),
     };
-    let home = directories::BaseDirs::new()
-        .map(|d| d.home_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("/"));
+    let home = crate::rules::config::home();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    // `config::path`'s own home, so the two differ only by XDG_CONFIG_HOME.
-    let cleared_env_config = cleared_env_config(&config_path, &crate::rules::config::home());
+    let cleared_env_config = cleared_env_config(&config_path, &home);
     let (runs, container_runs) = summarize_runs(&state_dir, &recent_runs(&state_dir));
     Facts {
         os: std::env::consts::OS,
@@ -343,7 +330,7 @@ mod tests {
         assert_eq!(log.lines, 7);
         assert_eq!(log.oldest.as_deref(), Some("2026-10-31T00:00:00Z"));
         assert_eq!(log.newest.as_deref(), Some("no-timestamp"));
-        assert_eq!(containers, ["early", "early-copy", "late"]);
+        assert_eq!(containers, ["late", "early", "early-copy"]);
     }
 
     #[test]

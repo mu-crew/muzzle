@@ -34,6 +34,12 @@ pub struct Dirs {
     pub grok: PathBuf,
 }
 
+pub(crate) fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 impl Dirs {
     /// Each harness's default under `home`.
     pub fn under(home: &Path) -> Dirs {
@@ -49,16 +55,11 @@ impl Dirs {
     /// do for the harness and for doctor. Muse Code runs hooks with a cleared
     /// environment, so its path stays fixed under the home directory.
     pub fn from_env(home: &Path) -> Dirs {
-        let env = |var: &str| {
-            std::env::var_os(var)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
         let d = Dirs::under(home);
         Dirs {
-            claude: env("CLAUDE_CONFIG_DIR").unwrap_or(d.claude),
-            codex: env("CODEX_HOME").unwrap_or(d.codex),
-            grok: env("GROK_HOME").unwrap_or(d.grok),
+            claude: env_dir("CLAUDE_CONFIG_DIR").unwrap_or(d.claude),
+            codex: env_dir("CODEX_HOME").unwrap_or(d.codex),
+            grok: env_dir("GROK_HOME").unwrap_or(d.grok),
             home: d.home,
         }
     }

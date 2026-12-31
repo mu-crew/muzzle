@@ -197,7 +197,6 @@ fn claude_may_allow(m: &super::resolve::Match<'_>, command: &str) -> bool {
     if m.provenance == MatchProvenance::Inspected {
         return false;
     }
-    // One simple command (checked above), from its command word.
     let own = super::shell::commands(&command[at..]);
     let [own] = own.as_slice() else {
         return false;
@@ -546,22 +545,17 @@ mod tests {
                     undecided(&r);
                 }
             }
-            for cmd in [
-                "cargo test --locked",
-                "timeout 600 contrib/fast-gate",
-                "CI=1 env RUST_LOG=x nice -n 5 time cargo build --release",
-                "timeout -s KILL 600 cargo test",
-                "/usr/bin/time -v cargo clippy",
-            ] {
-                let r = claude(cmd, &c);
-                // linuxpc's anchors skip `timeout N` but not every option
-                // form, so some of these match no rule there.
-                if r != json!({}) {
-                    updated(&r);
-                }
-            }
             for cmd in ["cargo test --locked", "timeout 600 contrib/fast-gate"] {
                 updated(&claude(cmd, &c));
+            }
+            if name == "template" {
+                for cmd in [
+                    "CI=1 env RUST_LOG=x nice -n 5 time cargo build --release",
+                    "timeout -s KILL 600 cargo test",
+                    "/usr/bin/time -v cargo clippy",
+                ] {
+                    updated(&claude(cmd, &c));
+                }
             }
         }
     }
@@ -1256,10 +1250,11 @@ mod tests {
         let eff = c.resolve(dir.path());
         let inspected = super::super::resolve::Match {
             provenance: MatchProvenance::Inspected,
-            ..eff.rule("a").unwrap()
+            ..eff.rule("b").unwrap()
         };
-        // `./tool` alone matches `b` directly, and would be allowed.
-        assert!(claude_may_allow(&eff.rule("b").unwrap(), "./tool"));
-        assert!(!claude_may_allow(&inspected, "./tool"));
+        let command = "./tool";
+        assert!(claude_may_allow(&eff.rule("b").unwrap(), command));
+        assert!(!claude_may_allow(&eff.rule("a").unwrap(), command));
+        assert!(!claude_may_allow(&inspected, command));
     }
 }

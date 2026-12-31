@@ -4,7 +4,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{Config, Entry};
-use crate::cli::Class;
 use crate::rules::heads::Matcher;
 
 impl Config {
@@ -53,10 +52,7 @@ impl Config {
                         _ => None,
                     },
                     slots: e.slots,
-                    class: e.class.map(|c| match c {
-                        Class::High => "high",
-                        Class::Normal => "normal",
-                    }),
+                    class: e.class.map(crate::rules::class_str),
                     enabled: e.enabled,
                 })
                 .collect()

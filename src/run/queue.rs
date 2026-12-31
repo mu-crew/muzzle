@@ -102,8 +102,7 @@ impl Queue<'_> {
             }
             let queue = admit::queue(s);
             let Some(at) = queue.iter().position(|w| w.ticket == self.ticket) else {
-                // Only a waiter whose pid reads as dead is pruned, and this
-                // one is running; a hand-edited state file is the only way.
+                // Another poll may have admitted this waiter before a force drop.
                 bail!("ticket {} vanished from the queue", self.ticket);
             };
             let waiting = Poll::Waiting {
@@ -239,17 +238,15 @@ impl Queue<'_> {
             (Some(p), None) => format!("same pane ({p})"),
             (None, a) => format!("same agent ({})", a.as_deref().unwrap_or("?")),
         };
-        let details: Vec<String> = mine
-            .iter()
-            .map(|h| {
-                format!(
-                    "ticket {}, {} slots, {}",
-                    h.ticket,
-                    h.claim.slots,
-                    holder_state(h, now, &ProcLive)
-                )
-            })
-            .collect();
+        let detail = |h: &&Holder| {
+            format!(
+                "ticket {}, {} slots, {}",
+                h.ticket,
+                h.claim.slots,
+                holder_state(h, now, &ProcLive)
+            )
+        };
+        let details: Vec<String> = mine.iter().map(detail).collect();
         let warning = format!(
             "muzzle: warning: {who} already holds {slots} slots ({})",
             details.join("; ")
@@ -265,17 +262,7 @@ impl Queue<'_> {
         if admitted || self.allow_concurrent || own == 0 || need <= free || need > free + own {
             return (Some(warning), None);
         }
-        let named: Vec<String> = orphans
-            .iter()
-            .map(|h| {
-                format!(
-                    "ticket {}, {} slots, {}",
-                    h.ticket,
-                    h.claim.slots,
-                    holder_state(h, now, &ProcLive)
-                )
-            })
-            .collect();
+        let named: Vec<String> = orphans.iter().copied().map(detail).collect();
         let tickets: Vec<String> = orphans.iter().map(|h| h.ticket.to_string()).collect();
         let refusal = format!(
             "muzzle: refusing to queue behind own orphaned claim ({}); run `muzzle drop {}` \

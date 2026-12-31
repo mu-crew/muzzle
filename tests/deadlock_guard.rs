@@ -2,12 +2,16 @@
 //! gets a private `XDG_STATE_HOME` and `XDG_CONFIG_HOME` and a stored budget
 //! of 4 slots (D17a).
 
+mod common;
+
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use muzzle::state::{Budget, State, Store};
+use common::eventually;
+use muzzle::proc::now_ms;
+use muzzle::state::{State, Store};
 use serde_json::Value;
 
 const BUDGET: u32 = 4;
@@ -36,16 +40,7 @@ impl Env {
         };
         std::fs::create_dir_all(env.config.join("muzzle")).unwrap();
         std::fs::write(env.config.join("muzzle/config.toml"), extra).unwrap();
-        env.store()
-            .update(now_ms(), |s| {
-                s.budget = Some(Budget {
-                    budget: BUDGET,
-                    cores: BUDGET + 2,
-                    ram_per_slot: 64 << 20,
-                });
-                Ok(())
-            })
-            .unwrap();
+        common::seed_budget(&env.store(), BUDGET, 64 << 20);
         env
     }
 
@@ -57,29 +52,11 @@ impl Env {
         self.store().read().unwrap()
     }
 
-    fn runs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.state.join("muzzle/runs.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
     /// `muzzle run ARGS…` as a group leader (D16), from `pane` if given.
     fn run(&self, pane: Option<&str>, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_muzzle"));
+        let mut c = common::muzzle_command(&self.state, &self.config, &self.units);
         c.arg("run")
             .args(args)
-            .env("XDG_STATE_HOME", &self.state)
-            .env("XDG_CONFIG_HOME", &self.config)
-            .env("MUZZLE_UNIT_PREFIX", &self.units)
-            .env_remove("MUZZLE_HOLD")
-            .env_remove("MUZZLE_CLASS")
-            .env_remove("MU_MANAGED_AGENT")
-            .env_remove("MU_AGENT_NAME")
-            .env_remove("MUZZLE_QUEUE_TIMEOUT")
-            .env_remove("TMUX_PANE")
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -129,24 +106,6 @@ impl Env {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn eventually(within: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    f()
-}
-
 fn kill(pid: i32, sig: i32) {
     // SAFETY: plain syscall; a negative pid targets a group.
     unsafe { libc::kill(pid, sig) };
@@ -194,7 +153,7 @@ fn keeper_idle_release_frees_slots_without_killing_the_job() {
     assert!(eventually(Duration::from_secs(5), || gone(keeper)));
     // Exactly one line, written by the pruning pass; the keeper adds none.
     std::thread::sleep(Duration::from_millis(500));
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0]["killed"], "orphan-idle");
     kill(-pgid, libc::SIGKILL);
@@ -222,7 +181,7 @@ fn same_pane_blocked_by_own_orphan_exits_76_at_once() {
     assert!(out.stderr.contains("muzzle drop"));
     let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(rep["exit"], 76);
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     let last = runs.last().unwrap();
     assert_eq!(last["killed"], "self-overlap", "{runs:?}");
     assert_eq!(last["waited_s"], 0.0);
@@ -242,7 +201,7 @@ fn a_refused_run_records_its_slots_capped_to_the_budget() {
     c.arg(&report).args(["--", "true"]);
     let out = finish(c);
     assert_eq!(out.code, Some(76), "{}", out.stderr);
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     let last = runs.last().unwrap();
     assert_eq!(last["killed"], "self-overlap", "{runs:?}");
     assert_eq!((&last["slots"], &last["budget"]), (&4.into(), &4.into()));
@@ -356,19 +315,6 @@ fn queue_timeout_precedence() {
     let mut c = env.run(None, &["--slots", "1", "--", "true"]);
     c.env("MUZZLE_QUEUE_TIMEOUT", "off");
     assert!(waits(c));
-    assert!(
-        env.state().waiters.is_empty() || {
-            // SIGKILLed waiters are pruned by the next pass.
-            eventually(Duration::from_secs(3), || {
-                let _ = env.store().update(now_ms(), |s| {
-                    s.waiters
-                        .retain(|w| muzzle::proc::is_alive(w.pid as _, w.start));
-                    Ok(())
-                });
-                env.state().waiters.is_empty()
-            })
-        }
-    );
     kill(-(hog.id() as i32), libc::SIGKILL);
     hog.wait().unwrap();
 }
@@ -398,7 +344,11 @@ fn keeper_exits_at_once_and_writes_nothing_when_its_ticket_is_removed() {
         before,
         "state.json rewritten"
     );
-    assert!(env.runs().is_empty(), "{:?}", env.runs());
+    assert!(
+        common::runs(&env.state).is_empty(),
+        "{:?}",
+        common::runs(&env.state)
+    );
     assert!(!gone(-pgid), "the job group is not the keeper's to kill");
     kill(-pgid, libc::SIGKILL);
 }

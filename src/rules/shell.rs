@@ -77,10 +77,7 @@ pub fn command_spans(text: &str) -> Vec<Vec<(String, usize)>> {
         .filter(|(words, _)| !words.is_empty())
         .map(|(ws, ss)| {
             ws.into_iter()
-                .zip(
-                    ss.into_iter()
-                        .map(|c| bytes.get(c).copied().unwrap_or(text.len())),
-                )
+                .zip(ss.into_iter().map(|c| bytes[c]))
                 .collect()
         })
         .collect()
@@ -1144,8 +1141,8 @@ pub fn command_word(text: &str) -> Option<usize> {
     if spans.len() != 1 {
         return None;
     }
-    let spans = spans.remove(0);
-    let words: Vec<String> = spans.iter().map(|(w, _)| w.clone()).collect();
+    let mut spans = spans.remove(0);
+    let words: Vec<String> = spans.iter_mut().map(|(w, _)| std::mem::take(w)).collect();
     let mut at = 0;
     // R5 (fix-hook-strict): an assignment is one only in the shell's
     // position, before the first prefix, or as env's operand right after
@@ -1216,11 +1213,7 @@ pub fn command_word(text: &str) -> Option<usize> {
 pub fn runs_muzzle(text: &str) -> bool {
     // Substitutions lex as commands of their own, ahead of their parent:
     // the first command in the text is the one that starts first.
-    let Some(first) = command_spans(text)
-        .into_iter()
-        .filter(|c| !c.is_empty())
-        .min_by_key(|c| c[0].1)
-    else {
+    let Some(first) = command_spans(text).into_iter().min_by_key(|c| c[0].1) else {
         return false;
     };
     let words: Vec<String> = first.into_iter().map(|(w, _)| w).collect();

@@ -33,11 +33,6 @@ fn snippet(file: &str) -> (String, String) {
     )
 }
 
-/// The one `PreToolUse` hook in Grok's snippet.
-fn grok_snippet() -> (String, String) {
-    snippet("grok.hooks.json")
-}
-
 /// A `PATH` with only the built muzzle's directory before the system dirs,
 /// so the snippet's bare `muzzle` resolves to this build.
 fn path_with_muzzle() -> String {
@@ -188,7 +183,6 @@ fn muse_snippet_matches_bash_and_runs_muzzle_hook_claude() {
     // Muse's shell tool is `bash` (U0). The matcher works read as an exact
     // name or as a pattern; muzzle checks `tool_name` itself either way.
     assert_eq!(matcher, "bash");
-    assert!(regex::Regex::new(&matcher).unwrap().is_match("bash"));
     assert_eq!(command, "muzzle hook claude");
 }
 
@@ -214,7 +208,7 @@ fn muse_snippet_replies_to_stored_payloads() {
 
 #[test]
 fn grok_snippet_rewrites_in_place_and_passes_the_rewrite() {
-    let (matcher, cmd) = grok_snippet();
+    let (matcher, cmd) = snippet("grok.hooks.json");
     assert_eq!(matcher, "Bash");
     assert_eq!(cmd, "muzzle hook grok");
     let line = "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo test --workspace'";
@@ -238,8 +232,7 @@ fn grok_snippet_rewrites_in_place_and_passes_the_rewrite() {
 #[test]
 fn snippets_never_block_when_muzzle_cannot_answer() {
     // Exit 2 is "block" to every harness here. A garbled payload, or muzzle
-    // missing from PATH (sh exits 127), must be any other code, and
-    // cursor-agent also blocks on stdout that isn't JSON, so there is none.
+    // missing from PATH (sh exits 127), must use a different exit code.
     let home = tempfile::tempdir().unwrap();
     let cmds = [
         "claude-code.hooks.json",

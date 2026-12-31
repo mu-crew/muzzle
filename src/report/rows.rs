@@ -175,27 +175,24 @@ fn suggest(i: SuggestIn) -> Suggest {
     let cap = |s: u32| s.clamp(1, i.budget);
     let mut out: Vec<(u32, Tag, String)> = Vec::new();
     if n >= MIN_CLEAN_RUNS {
-        let by_cores = i.cores_p90.map(|c| c.ceil() as u32);
+        let by_cores = i.cores_p90.map(|c| (c.ceil() as u32, c));
         let by_mem = i
             .mem_p90
             .zip(i.mem_per_slot_mb)
-            .map(|(m, per)| (m / per).ceil() as u32);
+            .map(|(m, per)| ((m / per).ceil() as u32, m, per));
         match (by_cores, by_mem) {
-            (Some(c), m) if m.is_none_or(|m| c >= m) => out.push((
+            (Some((c, p90)), m) if m.is_none_or(|(m, _, _)| c >= m) => out.push((
                 cap(c),
                 Tag::Measured,
-                format!(
-                    "p90 cores {:.1} over {n} clean runs",
-                    i.cores_p90.unwrap_or_default()
-                ),
+                format!("p90 cores {p90:.1} over {n} clean runs"),
             )),
-            (_, Some(m)) => out.push((
-                cap(m),
+            (_, Some((slots, mem, per))) => out.push((
+                cap(slots),
                 Tag::Measured,
                 format!(
                     "p90 mem {} over {n} clean runs, {} per slot",
-                    gb(i.mem_p90.unwrap_or_default()),
-                    gb(i.mem_per_slot_mb.unwrap_or_default())
+                    gb(mem),
+                    gb(per)
                 ),
             )),
             _ => {}

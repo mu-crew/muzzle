@@ -68,8 +68,12 @@ fn every_config_example_loads() {
                 .unwrap_or_else(|e| panic!("{f}:{line}: example doesn't load: {e}"));
             // A machine file shown next to the root must actually be found.
             if blocks.get(i + 1).is_some_and(|(_, b)| is_machine_file(b)) {
+                let includes = cfg.includes();
                 assert!(
-                    cfg.includes().iter().all(|(_, found)| *found),
+                    includes
+                        .iter()
+                        .any(|(path, _)| path.ends_with("machine.toml"))
+                        && includes.iter().all(|(_, found)| *found),
                     "{f}:{line}: machine.toml not included"
                 );
             }

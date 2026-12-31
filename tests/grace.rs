@@ -2,11 +2,15 @@
 //! plan §2): each test gets a private `XDG_STATE_HOME` and `XDG_CONFIG_HOME`,
 //! and a stored budget of 4 slots (D17a) seeded into `state.json`.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use muzzle::state::{Budget, State, Store};
+use common::eventually;
+use muzzle::proc::now_ms;
+use muzzle::state::{State, Store};
 use serde_json::Value;
 
 struct Env {
@@ -32,16 +36,7 @@ impl Env {
         };
         std::fs::create_dir_all(env.config.join("muzzle")).unwrap();
         std::fs::create_dir_all(&env.scratch).unwrap();
-        env.store()
-            .update(now_ms(), |s| {
-                s.budget = Some(Budget {
-                    budget: 4,
-                    cores: 6,
-                    ram_per_slot: 1 << 30,
-                });
-                Ok(())
-            })
-            .unwrap();
+        common::seed_budget(&env.store(), 4, 1 << 30);
         env
     }
 
@@ -57,14 +52,6 @@ impl Env {
         std::fs::read(self.state.join("muzzle/state.json")).unwrap()
     }
 
-    fn runs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.state.join("muzzle/runs.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
     fn report(&self, name: &str) -> Value {
         let text = std::fs::read_to_string(self.scratch.join(name)).unwrap();
         serde_json::from_str(&text).unwrap()
@@ -72,20 +59,10 @@ impl Env {
 
     /// `muzzle ARGS…`, in the caller's group.
     fn muzzle(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_muzzle"));
+        let mut c = common::muzzle_command(&self.state, &self.config, "muzzle-grace-test");
         c.args(args)
-            .env("XDG_STATE_HOME", &self.state)
-            .env("XDG_CONFIG_HOME", &self.config)
             .env("MUZZLE", env!("CARGO_BIN_EXE_muzzle"))
-            .env("MUZZLE_UNIT_PREFIX", "muzzle-grace-test")
-            .env_remove("MUZZLE_HOLD")
-            .env_remove("MUZZLE_CLASS")
-            .env_remove("MU_MANAGED_AGENT")
-            .env_remove("MU_AGENT_NAME")
-            .env_remove("TMUX_PANE")
-            .env_remove("MUZZLE_QUEUE_TIMEOUT")
             .env_remove("MUZZLE_GRACE")
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         c
@@ -101,24 +78,6 @@ impl Env {
             .args(["--", "bash", "-c", script]);
         c
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn eventually(within: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    f()
 }
 
 fn text(out: &Output) -> String {
@@ -152,7 +111,7 @@ fn a_fast_command_leaves_no_trace_and_reports_unpromoted() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
     assert_eq!(env.state_bytes(), before, "state.json was written");
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.state).is_empty());
     let r = env.report("r.json");
     assert_eq!(r["promoted"], false);
     assert_eq!(r["slots"], 0);
@@ -191,7 +150,7 @@ fn an_idle_long_command_does_not_promote() {
         .unwrap();
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(env.state_bytes(), before);
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.state).is_empty());
     let r = env.report("r.json");
     assert_eq!(r["promoted"], false);
     assert!(r["ran_s"].as_f64().unwrap() >= 2.0);
@@ -212,7 +171,7 @@ fn run_timeout_before_promotion_reports_the_kill() {
     let r = env.report("r.json");
     assert_eq!(r["promoted"], false);
     assert_eq!(r["killed"], "timeout");
-    assert!(env.runs().is_empty());
+    assert!(common::runs(&env.state).is_empty());
 }
 
 #[test]
@@ -241,7 +200,7 @@ fn a_cpu_burner_promotes_holds_slots_and_is_logged() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     assert!(env.state().holders.is_empty(), "slots not released");
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["rule"], "unmatched-heavy");
     assert!(runs[0]["ran_s"].as_f64().unwrap() >= 1.0);
@@ -290,7 +249,7 @@ fn an_inner_run_is_not_swallowed_by_a_grace_holder() {
     let r = env.report("inner.json");
     assert_eq!(r["slots"], 2, "inner run was swallowed as nested");
     assert!(!r["admitted_ms"].is_null());
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 2, "{runs:?}");
     assert!(runs.iter().any(|r| r["slots"] == 2 && r["rule"].is_null()));
     assert!(runs.iter().any(|r| r["rule"] == "unmatched-heavy"));
@@ -312,10 +271,11 @@ fn a_background_survivor_is_monitored_and_promotes() {
     assert_eq!(r["kept"], true);
     // A keeper holds the claim until the survivor is done, then logs it.
     assert!(
-        eventually(Duration::from_secs(10), || env.runs().len() == 1),
+        eventually(Duration::from_secs(10), || common::runs(&env.state).len()
+            == 1),
         "no run line"
     );
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     assert_eq!(runs[0]["rule"], "unmatched-heavy");
     assert_eq!(runs[0]["kept"], true);
     assert!(env.state().holders.is_empty());
@@ -331,7 +291,7 @@ fn an_unpromoted_run_takes_no_lock_and_leaves_a_corrupt_state_alone() {
     let lock = std::fs::File::create(muzzle.join("state.lock")).unwrap();
     lock.lock().unwrap();
     let marker = dir.path().join("ran");
-    let out = Command::new(env!("CARGO_BIN_EXE_muzzle"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_muzzle"))
         .args(["run", "--grace", "2", "--", "touch"])
         .arg(&marker)
         .env("XDG_STATE_HOME", dir.path().join("state"))
@@ -342,9 +302,15 @@ fn an_unpromoted_run_takes_no_lock_and_leaves_a_corrupt_state_alone() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ran = eventually(Duration::from_secs(5), || marker.exists());
-    let out = out.wait_with_output().unwrap();
-    assert!(ran, "blocked on state.lock: {}", text(&out));
+    if !eventually(Duration::from_secs(5), || {
+        child.try_wait().unwrap().is_some()
+    }) {
+        let _ = child.kill();
+        child.wait().unwrap();
+        panic!("unpromoted run did not finish while state.lock was held");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(marker.exists(), "command did not run: {}", text(&out));
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(std::fs::read(muzzle.join("state.json")).unwrap(), b"{ torn");
     assert!(!text(&out).contains("unreadable"), "{}", text(&out));
@@ -440,7 +406,7 @@ fn admitted_ms_is_the_claim_not_the_spawn_and_dead_holders_are_not_held() {
         admitted >= t0 + 700,
         "admitted_ms is the spawn: {admitted} vs {t0}"
     );
-    let runs = env.runs();
+    let runs = common::runs(&env.state);
     let line = runs
         .iter()
         .find(|l| l["rule"] == "unmatched-heavy")

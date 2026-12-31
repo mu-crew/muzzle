@@ -177,18 +177,22 @@ pub(super) fn summary(r: &Value) -> String {
 mod tests {
     use super::*;
 
-    /// Under muzzle the held figure uses muzzle's locked times, not the
-    /// bench's spawn-relative estimate, which can overlap.
-    #[test]
-    fn held_slots_prefer_muzzles_own_times() {
-        let header = Header {
+    fn header(window_s: f64, calls_kept: u64) -> Header {
+        Header {
             host: "linuxpc".into(),
             cores: 16,
             ram_gb: 31,
             date: "2026-10-08".into(),
-            window_s: 10.0,
-            calls_kept: 2,
-        };
+            window_s,
+            calls_kept,
+        }
+    }
+
+    /// Under muzzle the held figure uses muzzle's locked times, not the
+    /// bench's spawn-relative estimate, which can overlap.
+    #[test]
+    fn held_slots_prefer_muzzles_own_times() {
+        let header = header(10.0, 2);
         let o = |admitted: f64, end: f64, held| Outcome {
             matched: true,
             slots: 3,
@@ -220,14 +224,7 @@ mod tests {
 
     #[test]
     fn result_has_every_d35_field() {
-        let header = Header {
-            host: "linuxpc".into(),
-            cores: 16,
-            ram_gb: 31,
-            date: "2026-10-08".into(),
-            window_s: 86400.0,
-            calls_kept: 2,
-        };
+        let header = header(86400.0, 2);
         let o = |start: f64, admitted: f64, end: f64, slots| Outcome {
             matched: true,
             slots,
@@ -276,14 +273,7 @@ mod tests {
     /// leave it out (D35, amended 2026-10-30).
     #[test]
     fn matched_wait_leaves_out_unmatched_calls() {
-        let header = Header {
-            host: "linuxpc".into(),
-            cores: 16,
-            ram_gb: 31,
-            date: "2026-10-08".into(),
-            window_s: 10.0,
-            calls_kept: 3,
-        };
+        let header = header(10.0, 3);
         let o = |matched, admitted: f64, end: f64| Outcome {
             matched,
             slots: 1,

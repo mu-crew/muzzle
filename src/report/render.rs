@@ -273,6 +273,21 @@ pub fn render(runs: &[Run], args: &ReportArgs, now: f64, host: Host) -> anyhow::
 }
 
 #[cfg(test)]
+pub(super) fn assert_rule_table_width(text: &str) {
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("rule\t"));
+    let header = lines
+        .next()
+        .unwrap_or_else(|| panic!("missing table header: {text}"));
+    let tabs = |line: &str| line.matches('\t').count();
+    assert!(
+        lines
+            .take_while(|l| !l.is_empty())
+            .all(|l| tabs(l) == tabs(header)),
+        "{text}"
+    );
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::tests::{HOST, T0, args, with_cores};
     use super::*;
@@ -293,19 +308,7 @@ mod tests {
         assert!(out.contains("insufficient data (3 runs)"), "{out}");
         assert!(out.contains(UNMATCHED_HINT), "{out}");
         assert!(out.contains("utilisation "), "{out}");
-        // Every row has as many columns as the header (L2 added one).
-        let lines: Vec<&str> = out
-            .lines()
-            .skip_while(|l| !l.starts_with("rule\t"))
-            .collect();
-        let tabs = |l: &str| l.matches('\t').count();
-        assert!(
-            lines[1..]
-                .iter()
-                .take_while(|l| !l.is_empty())
-                .all(|l| tabs(l) == tabs(lines[0])),
-            "{out}"
-        );
+        assert_rule_table_width(&out);
     }
 
     #[test]

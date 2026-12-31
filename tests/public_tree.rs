@@ -1,18 +1,24 @@
 //! Tracked files carry no term from the local term list (one term per line,
 //! `#` comments) at `$MU_PUBLIC_TERMS`, else `~/.config/mu/public-terms.txt`.
-//! Without that file the check passes.
+//! The default list is optional. An explicitly selected list must be readable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn local_terms() -> Vec<String> {
-    let file = std::env::var_os("MU_PUBLIC_TERMS")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/mu/public-terms.txt"))
-        });
-    let Some(text) = file.and_then(|f| std::fs::read_to_string(f).ok()) else {
+    let explicit = std::env::var_os("MU_PUBLIC_TERMS");
+    let file = explicit.as_ref().map(PathBuf::from).or_else(|| {
+        std::env::var_os("HOME").map(|h| Path::new(&h).join(".config/mu/public-terms.txt"))
+    });
+    let Some(file) = file else {
         return Vec::new();
+    };
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+            return Vec::new();
+        }
+        Err(e) => panic!("reading public term list {}: {e}", file.display()),
     };
     text.lines()
         .map(str::trim)

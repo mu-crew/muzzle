@@ -79,13 +79,13 @@ pub fn check(f: &Facts) -> Report {
         found: f.config_exists,
     }];
     if let Ok(c) = &f.config {
-        config_files.extend(c.includes().into_iter().map(|(file, found)| ConfigFile {
-            file,
+        config_files.extend(c.includes().iter().map(|(file, found)| ConfigFile {
+            file: file.clone(),
             role: "include",
-            found,
+            found: *found,
         }));
     }
-    let path_tables = f.config.as_ref().ok().map(Config::path_table_count);
+    let path_tables = f.config.as_ref().ok().map(|c| c.tables.len());
     let (reserve, overcommit, config_slots, rules, hash, config_error) = match &f.config {
         Ok(c) => (
             Some(c.reserve),

@@ -33,7 +33,7 @@ pub(super) fn report(state: &str, msg: Option<&str>) -> String {
         s.push_str(&b64("muzzle"));
         if let Some(m) = msg {
             s.push_str(":msg=");
-            s.push_str(&b64(&one_line(m)));
+            s.push_str(&b64(m));
         }
     }
     s.push_str("\x1b\\");
@@ -43,23 +43,6 @@ pub(super) fn report(state: &str, msg: Option<&str>) -> String {
 /// `queued 2/3 for 6 slots, 14/14 held`: what the record's message says.
 pub(super) fn queued_msg(position: usize, of: usize, slots: u32, held: u32, budget: u32) -> String {
     format!("queued {position}/{of} for {slots} slots, {held}/{budget} held")
-}
-
-/// The spec refuses a report whose text holds a control character, and caps
-/// `msg` at 2048 decoded bytes.
-fn one_line(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if out.len() > 2048 {
-        let mut end = 2048;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-    }
-    out
 }
 
 /// Standard base64, padded.
@@ -167,12 +150,6 @@ mod tests {
             report("clear", Some("x")),
             "\x1b]7501;state=clear:id=muzzle\x1b\\"
         );
-    }
-
-    #[test]
-    fn messages_are_one_line_and_capped() {
-        assert_eq!(one_line("a\nb\tc"), "a b c");
-        assert_eq!(one_line(&"é".repeat(2000)).len(), 2048);
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! An order-keeping JSON tree for the harness settings files `init`
-//! rewrites. serde_json's `Value` sorts object keys unless its
-//! `preserve_order` feature is on, and that feature pulls a crate the build
-//! doesn't have yet. The files are shared (every-harness D13), so every key
-//! muzzle doesn't own must come back where it was.
+//! rewrites. It keeps duplicate keys in document order (every-harness D13)
+//! so entries outside muzzle's hooks survive a rewrite in place.
 
 use std::fmt;
 
@@ -71,10 +69,6 @@ impl Object {
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
         self.position(key).map(|i| &mut self.0[i].1)
-    }
-
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.position(key).is_some()
     }
 
     /// Replaces the value in place, or appends the member.

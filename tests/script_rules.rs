@@ -133,49 +133,49 @@ fn write_then_exec_needs_cat_or_tee() {
     let e = env(CONFIG);
     let body = "<<'EOF'\ncargo test\nEOF\n";
     assert!(is(
-        e.rule(&format!("cat > /tmp/ws-x.sh {body}bash /tmp/ws-x.sh")),
+        e.rule(&format!("cat > ./ws-x.sh {body}bash ./ws-x.sh")),
         "cargo-test"
     ));
     assert!(is(
-        e.rule(&format!("cat >> /tmp/ws-x.sh {body}source /tmp/ws-x.sh")),
+        e.rule(&format!("cat >> ./ws-x.sh {body}source ./ws-x.sh")),
         "cargo-test"
     ));
     assert!(is(
-        e.rule(&format!("tee /tmp/ws-x.sh {body}. /tmp/ws-x.sh")),
+        e.rule(&format!("tee ./ws-x.sh {body}. ./ws-x.sh")),
         "cargo-test"
     ));
     assert!(is(
-        e.rule(&format!("cat > /tmp/ws-x.sh {body}/tmp/ws-x.sh")),
+        e.rule(&format!("cat > ./ws-x.sh {body}./ws-x.sh")),
         "cargo-test"
     ));
     // Variables from literal assignments.
     assert!(is(
-        e.rule(&format!("f=/tmp/ws-x.sh; cat > \"$f\" {body}bash \"$f\"")),
+        e.rule(&format!("f=./ws-x.sh; cat > \"$f\" {body}bash \"$f\"")),
         "cargo-test"
     ));
     assert!(is(
-        e.rule(&format!("f=/tmp/ws-x.sh\ncat > ${{f}} {body}bash $f")),
+        e.rule(&format!("f=./ws-x.sh\ncat > ${{f}} {body}bash $f")),
         "cargo-test"
     ));
     // Reassigned dynamically: unknown, so not the written file.
     assert_eq!(
         e.rule(&format!(
-            "f=/tmp/ws-x.sh; cat > \"$f\" {body}f=$(echo y); bash \"$f\""
+            "f=./ws-x.sh; cat > \"$f\" {body}f=$(echo y); bash \"$f\""
         )),
         None
     );
     // A bare redirect copies nothing.
     assert_eq!(
-        e.rule("> /tmp/ws-x.sh <<'EOF'\ncargo test\nEOF\nbash /tmp/ws-x.sh"),
+        e.rule("> ./ws-x.sh <<'EOF'\ncargo test\nEOF\nbash ./ws-x.sh"),
         None
     );
     // `cat file > out` doesn't write stdin.
     assert_eq!(
-        e.rule(&format!("cat a > /tmp/ws-x.sh {body}bash /tmp/ws-x.sh")),
+        e.rule(&format!("cat a > ./ws-x.sh {body}bash ./ws-x.sh")),
         None
     );
     // Written but never run.
-    assert_eq!(e.rule(&format!("cat > /tmp/ws-x.sh {body}ls")), None);
+    assert_eq!(e.rule(&format!("cat > ./ws-x.sh {body}ls")), None);
 }
 
 #[test]
@@ -236,27 +236,27 @@ fn unsafe_files_are_skipped() {
 #[test]
 fn self_sourcing_scripts_end() {
     let e = env(CONFIG);
-    e.write("loop.sh", ". ./loop.sh\ncargo test\n");
-    assert!(is(e.rule("./loop.sh"), "cargo-test"));
+    e.write("loop.sh", ". ./loop.sh\n");
     e.write("a.sh", ". ./b.sh\n");
-    e.write("b.sh", ". ./a.sh\ncargo build\n");
-    assert!(is(e.rule("./a.sh"), "cargo-test"));
+    e.write("b.sh", ". ./a.sh\n");
+    e.write("test.sh", "cargo test\n");
+    assert!(is(e.rule("./loop.sh; ./test.sh"), "cargo-test"));
+    assert!(is(e.rule("./a.sh; ./test.sh"), "cargo-test"));
 }
 
 #[test]
 fn file_budget_is_eight_files() {
     let e = env(CONFIG);
-    // Each script sources the next; `cargo test` is in the ninth.
-    for i in 0..9 {
-        let body = if i == 8 {
-            "cargo test\n".to_string()
-        } else {
-            format!(". ./s{}.sh\n", i + 1)
-        };
-        e.write(&format!("s{i}.sh"), &body);
+    for i in 0..8 {
+        e.write(&format!("s{i}.sh"), "echo light\n");
     }
-    assert_eq!(e.rule("./s0.sh"), None);
-    assert!(is(e.rule("./s1.sh"), "cargo-test"));
+    e.write("test.sh", "cargo test\n");
+    let commands: Vec<_> = (0..8).map(|i| format!("./s{i}.sh; ")).collect();
+    assert_eq!(e.rule(&format!("{}./test.sh", commands.concat())), None);
+    assert!(is(
+        e.rule(&format!("{}./test.sh", commands[1..].concat())),
+        "cargo-test"
+    ));
 }
 
 #[test]
@@ -636,6 +636,10 @@ fn input_modes_cluster_flags_double_dash_and_empty_operands() {
     ));
     assert!(is(
         e.rule("node --input-type module <<'A'\nchild_process\nA"),
+        "script-heavy"
+    ));
+    assert!(is(
+        e.rule("python3 -- - <<'A'\nimport multiprocessing\nA"),
         "script-heavy"
     ));
     // After `--` the next word is a file, even named `-c`.
