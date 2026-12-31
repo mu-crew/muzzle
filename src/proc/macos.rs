@@ -165,6 +165,47 @@ pub(super) fn comm(pid: Pid) -> Option<String> {
     Some(c.to_string_lossy().into_owned())
 }
 
+/// `kern.bootsessionuuid`, fixed for a boot. `kern.boottime` moves whenever
+/// the wall clock is stepped, so it is only the fallback for a sandbox that
+/// denies the first.
+pub(super) fn boot_id() -> Option<String> {
+    boot_session().or_else(|| {
+        let t: Timeval = sysctl(c"kern.boottime").ok()?;
+        Some(format!("{}.{:06}", t.sec, t.usec))
+    })
+}
+
+fn boot_session() -> Option<String> {
+    // 36 characters and a NUL.
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: `buf` is `len` bytes; no new value is written.
+    let r = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let id = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// `struct timeval`; libc's has no `Default`, which [`sysctl`] needs.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Timeval {
+    sec: libc::time_t,
+    usec: libc::suseconds_t,
+}
+
+const _: () = assert!(mem::size_of::<Timeval>() == mem::size_of::<libc::timeval>());
+
 /// No subreapers on macOS: an orphan goes to launchd.
 pub(super) fn adopt_orphans() {}
 
@@ -252,4 +293,18 @@ pub(super) fn cgroup_populated(_rel: &str) -> Option<bool> {
 
 pub(super) fn cgroup_has_process(_leaf: &str) -> Option<bool> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_boot_session_is_readable_and_stable() {
+        let id = boot_session().expect("kern.bootsessionuuid");
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(boot_id(), Some(id));
+        let t: Timeval = sysctl(c"kern.boottime").unwrap();
+        assert!(t.sec > 0);
+    }
 }

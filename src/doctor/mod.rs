@@ -2,13 +2,14 @@
 //!
 //! Gathers [`Facts`] from the host, then [`check`] turns them into lines and
 //! warnings without I/O, so every rule here is unit-tested. Doctor never
-//! writes `state.json` or the config template: it may run while the queue
-//! is busy, and a check that changes what it checks is no check.
+//! writes `state.json` or the config template, nor moves a corrupt
+//! `state.json` aside: it may run while the queue is busy, and a check that
+//! changes what it checks is no check.
 //!
 //! Exit 0 means usable, even when only advisory (spec). A bad config exits
 //! 2, as `muzzle run` would; an unwritable state directory or an unreadable
-//! `state.json` (a newer schema, say) exits 125, since every `run` would
-//! fail on it.
+//! `state.json` exits 125, since every `run` fails on a newer schema and
+//! starts over from an empty queue on a corrupt file.
 
 mod checks;
 mod gather;
@@ -68,8 +69,8 @@ pub struct Facts {
     pub state_dir: PathBuf,
     /// `Err` with the reason when a file can't be created there.
     pub state_writable: Result<(), String>,
-    /// `Err` with the reason when `state.json` can't be read, as every
-    /// `run` would fail on it.
+    /// `Err` with the reason when `state.json` can't be read: a newer
+    /// schema or a corrupt file.
     pub state_readable: Result<(), String>,
     pub systemd: bool,
     pub runs: Option<RunsLog>,

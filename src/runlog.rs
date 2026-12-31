@@ -17,11 +17,16 @@
 //! when that span meets the period. Only a clock jump backwards can put a
 //! line before its archive's name; that is not handled.
 //!
+//! A pruned holder's run ended when it was last seen, which can be a month
+//! before the prune. Such a line goes straight to the archive whose span
+//! covers its month ([`archive_late`]), never behind a newer line of
+//! `runs.jsonl`, where the next archive's name would hide it.
+//!
 //! Rotation is best effort (rv020r_rotation_failure_wedges): a failure is
 //! one stderr line and the append still happens, because the append runs
 //! under the state lock inside a prune and failing it would wedge the host.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,18 +49,39 @@ pub const ARCHIVES_WARN_BYTES: u64 = 256 * 1024 * 1024;
 /// Appends `records` to `runs.jsonl`, rotating it first when its first line
 /// is from an earlier UTC month than `now_ms` or it has passed
 /// [`LIVE_MAX_BYTES`]. The caller holds the state lock, so nothing appends
-/// between the archive and the truncate.
+/// between the archive and the truncate. A record that ended in an
+/// earlier month than `now_ms` goes to that month's archive instead.
 pub fn append(dir: &Path, records: &[RunRecord], now_ms: u64) -> anyhow::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    if let Err(e) = rotate(dir, now_ms) {
-        eprintln!("muzzle: runs.jsonl rotation failed: {e:#}; appending anyway");
+    let now_month = &crate::admit::rfc3339(now_ms)[..7];
+    let rotated = rotate(dir, now_month)
+        .inspect_err(|e| {
+            eprintln!("muzzle: runs.jsonl rotation failed: {e:#}; appending anyway");
+        })
+        .is_ok();
+    let mut live = Vec::new();
+    let mut late: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for r in records {
+        let month = r.end.get(..7).filter(|m| month_start(m).is_some());
+        let lines = match month {
+            Some(m) if rotated && m < now_month => late.entry(m).or_default(),
+            _ => &mut live,
+        };
+        serde_json::to_writer(&mut *lines, r)?;
+        lines.push(b'\n');
     }
     let mut buf = Vec::new();
-    for r in records {
-        serde_json::to_writer(&mut buf, r)?;
-        buf.push(b'\n');
+    for (month, lines) in late {
+        if let Err(e) = archive_late(dir, month, &lines) {
+            eprintln!("muzzle: archiving a run of {month} failed: {e:#}; appending it instead");
+            buf.extend(lines);
+        }
+    }
+    buf.extend(live);
+    if buf.is_empty() {
+        return Ok(());
     }
     let path = dir.join(LIVE);
     OpenOptions::new()
@@ -66,7 +92,7 @@ pub fn append(dir: &Path, records: &[RunRecord], now_ms: u64) -> anyhow::Result<
         .with_context(|| format!("appending to {}", path.display()))
 }
 
-fn rotate(dir: &Path, now_ms: u64) -> anyhow::Result<()> {
+fn rotate(dir: &Path, now_month: &str) -> anyhow::Result<()> {
     let path = dir.join(LIVE);
     let file = match File::open(&path) {
         Ok(f) => f,
@@ -77,7 +103,6 @@ fn rotate(dir: &Path, now_ms: u64) -> anyhow::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    let now_month = &crate::admit::rfc3339(now_ms)[..7];
     // Torn or hand-edited lines are skipped. A file with no readable `end`
     // never forces a month rotation; the size bound still applies, named
     // for now.
@@ -92,38 +117,75 @@ fn rotate(dir: &Path, now_ms: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Gzips `runs.jsonl` into the next free `runs-<month>[-N].jsonl.gz`:
-/// temp file, fsync, rename. Leaves `runs.jsonl` as it was.
+/// Gzips `runs.jsonl` into the next free `runs-<month>[-N].jsonl.gz`.
+/// Leaves `runs.jsonl` as it was.
 fn archive(dir: &Path, month: &str) -> anyhow::Result<PathBuf> {
+    let dest = (1..)
+        .map(|n| dir.join(archive_name(month, n)))
+        .find(|p| !p.exists())
+        .expect("an unbounded range has a free name");
+    write_archive(dir, month, &dest, None, &mut File::open(dir.join(LIVE))?)?;
+    Ok(dest)
+}
+
+/// Adds `lines`, which ended in `month`, to the newest archive named no
+/// later than it: the one whose span (see the module docs) covers `month`.
+/// A new `runs-<month>` between two archives would instead cut short the
+/// span of the one before it, so one is made only when none is that old.
+fn archive_late(dir: &Path, month: &str, mut lines: &[u8]) -> anyhow::Result<()> {
+    let covering = archives(dir)?
+        .into_iter()
+        .rfind(|(m, _, _)| m.as_str() <= month)
+        .map(|(_, _, path)| path);
+    let dest = covering
+        .clone()
+        .unwrap_or_else(|| dir.join(archive_name(month, 1)));
+    write_archive(dir, month, &dest, covering.as_deref(), &mut lines)
+}
+
+/// Writes `lines` gzipped to `dest`, after the bytes of the archive `keep`
+/// if given (a gzip file may have several members): temp file, fsync,
+/// rename, so a crash leaves the old archive or the new one. An added member
+/// starts with a newline: the archive may end in a line a crash tore, which
+/// would swallow the first added one. Readers skip the blank line.
+fn write_archive(
+    dir: &Path,
+    month: &str,
+    dest: &Path,
+    keep: Option<&Path>,
+    lines: &mut dyn Read,
+) -> anyhow::Result<()> {
     let tmp = dir.join(format!("runs-{month}.jsonl.gz.tmp"));
     // A crash mid-archive leaves the temp file; an empty directory there is
     // cleared too. Anything else makes the create below fail, which
     // `append` survives.
     let _ = fs::remove_file(&tmp).or_else(|_| fs::remove_dir(&tmp));
-    let dest = write_archive(dir, month, &tmp);
-    if dest.is_err() {
+    let mut write = || -> anyhow::Result<()> {
+        let mut out = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        if let Some(old) = keep {
+            File::open(old)
+                .and_then(|mut f| io::copy(&mut f, &mut out))
+                .with_context(|| format!("copying {}", old.display()))?;
+        }
+        let mut gz = GzEncoder::new(out, Compression::default());
+        if keep.is_some() {
+            gz.write_all(b"\n")?;
+        }
+        io::copy(lines, &mut gz)?;
+        gz.finish()?
+            .sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        fs::rename(&tmp, dest).with_context(|| format!("renaming to {}", dest.display()))
+    };
+    let written = write();
+    if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    dest
-}
-
-fn write_archive(dir: &Path, month: &str, tmp: &Path) -> anyhow::Result<PathBuf> {
-    let mut src = File::open(dir.join(LIVE))?;
-    let out = File::create(tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    let mut gz = GzEncoder::new(out, Compression::default());
-    io::copy(&mut src, &mut gz)?;
-    gz.finish()?
-        .sync_all()
-        .with_context(|| format!("syncing {}", tmp.display()))?;
-    let dest = (1..)
-        .map(|n| dir.join(archive_name(month, n)))
-        .find(|p| !p.exists())
-        .expect("an unbounded range has a free name");
-    fs::rename(tmp, &dest).with_context(|| format!("renaming to {}", dest.display()))?;
+    written?;
     // The rename is durable only once the directory is. Best effort: not
     // every filesystem lets a directory be fsynced.
     let _ = File::open(dir).and_then(|d| d.sync_all());
-    Ok(dest)
+    Ok(())
 }
 
 fn archive_name(month: &str, n: u32) -> String {
@@ -693,6 +755,114 @@ mod tests {
             .map(|(m, n, _)| (m, n))
             .collect();
         assert_eq!(a, [("2026-10".into(), 1), ("2026-10".into(), 3)]);
+    }
+
+    /// A holder pruned after the month changed ended in the month before.
+    /// Behind November's lines it was archived as November, and a report on
+    /// October skipped it.
+    #[test]
+    fn a_run_that_ended_last_month_is_archived_there() {
+        let oct = nov15() - 20 * DAY;
+        let dec = nov15() + 20 * DAY;
+        let oct_only = |dir: &Path| {
+            let start = month_start("2026-10").unwrap();
+            let text = read(dir, Some((start, start + 1.0))).unwrap();
+            text.lines().filter(|l| l.contains("2026-10-")).count()
+        };
+        let line = |ms| serde_json::to_string(&rec(ms)).unwrap() + "\n";
+
+        // October's archive exists: the late line joins it.
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &[rec(oct)], oct).unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        append(dir.path(), &[rec(oct + 1000), rec(nov15() + 1000)], nov15()).unwrap();
+        assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
+        let gz = dir.path().join("runs-2026-10.jsonl.gz");
+        assert_eq!(gunzip(&gz), line(oct) + "\n" + &line(oct + 1000));
+        let live = fs::read_to_string(dir.path().join(LIVE)).unwrap();
+        assert_eq!(live, line(nov15()) + &line(nov15() + 1000));
+        append(dir.path(), &[rec(dec)], dec).unwrap();
+        assert_eq!(oct_only(dir.path()), 2);
+
+        // The prune's own append rotates October out first.
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &[rec(oct)], oct).unwrap();
+        append(dir.path(), &[rec(nov15()), rec(oct + 1000)], nov15()).unwrap();
+        append(dir.path(), &[rec(dec)], dec).unwrap();
+        assert_eq!(oct_only(dir.path()), 2);
+
+        // No archive reaches back to October: it gets one.
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        append(dir.path(), &[rec(oct)], nov15()).unwrap();
+        assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
+        append(dir.path(), &[rec(dec)], dec).unwrap();
+        assert_eq!(oct_only(dir.path()), 1);
+    }
+
+    /// A crash mid-append left October's last line torn, with no newline.
+    /// The late line used to run into it, and both were lost.
+    #[test]
+    fn a_late_line_survives_a_torn_archive_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let oct = nov15() - 20 * DAY;
+        let line = |ms| serde_json::to_string(&rec(ms)).unwrap() + "\n";
+        let torn = &line(oct + 1000)[..40];
+        fs::write(dir.path().join(LIVE), line(oct) + torn).unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        let late = [rec(oct + 2000), rec(oct + 3000)];
+        append(dir.path(), &late, nov15()).unwrap();
+        assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
+        let text = read(dir.path(), None).unwrap();
+        let ends: Vec<String> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+            .map(|r| r.end)
+            .collect();
+        let want = [oct, oct + 2000, oct + 3000, nov15()].map(crate::admit::rfc3339);
+        assert_eq!(ends, want, "{text}");
+        // Only the torn line itself is unreadable, blank lines aside.
+        let bad = text
+            .lines()
+            .filter(|l| !l.is_empty() && serde_json::from_str::<RunRecord>(l).is_err());
+        assert_eq!(bad.collect::<Vec<_>>(), [torn]);
+    }
+
+    /// An October archive that holds December lines too is only opened for
+    /// December because the next file starts there. A late November line
+    /// must not put a file in between.
+    #[test]
+    fn a_late_line_keeps_the_span_of_the_archive_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (oct, dec) = (nov15() - 20 * DAY, nov15() + 20 * DAY);
+        let line = |ms| serde_json::to_string(&rec(ms)).unwrap() + "\n";
+        fs::write(dir.path().join(LIVE), line(oct) + &line(dec)).unwrap();
+        archive(dir.path(), "2026-10").unwrap();
+        fs::write(dir.path().join(LIVE), line(dec + DAY)).unwrap();
+        append(dir.path(), &[rec(nov15())], dec + DAY).unwrap();
+        assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
+        for (month, day) in [("2026-11", "2026-11-15T"), ("2026-12", "2026-12-05T")] {
+            let start = month_start(month).unwrap();
+            let text = read(dir.path(), Some((start, start + 1.0))).unwrap();
+            assert!(text.contains(day), "{month}: {text}");
+        }
+    }
+
+    /// A late line whose archive can't be written is still logged, and a
+    /// clock that was ahead for one line doesn't make every later run late.
+    #[test]
+    fn a_late_line_falls_back_to_the_live_file() {
+        let oct = nov15() - 20 * DAY;
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        fs::create_dir_all(dir.path().join("runs-2026-10.jsonl.gz.tmp/x")).unwrap();
+        append(dir.path(), &[rec(oct)], nov15()).unwrap();
+        assert_eq!(read(dir.path(), None).unwrap().lines().count(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        append(dir.path(), &[rec(nov15() + 400 * DAY)], nov15()).unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        assert_eq!(names(dir.path()), ["runs.jsonl"]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use muzzle::admit::Class;
 use muzzle::proc;
-use muzzle::state::{Claim, Holder, Store};
+use muzzle::state::{Claim, Holder, ProcId, Store};
 
 struct Env {
     dir: tempfile::TempDir,
@@ -43,6 +43,10 @@ fn holder(ticket: u64, agent: &str, pid: u32, start: u64, pgid: Option<u32>, kep
         orphan_sample_ms: None,
         orphan_procs: None,
         grace: false,
+        job_procs: Vec::new(),
+        muzzle: None,
+        boot: proc::boot_id(),
+        unit: None,
         claim: Claim {
             slots: 2,
             class: Class::Normal,
@@ -62,7 +66,8 @@ fn dead(ticket: u64, agent: &str, pgid: Option<u32>) -> Holder {
 }
 
 /// A holder whose muzzle is the live leader of group `pgid` (a child we
-/// spawned): the birth-anchored evidence `--kill` needs. Live, so `--force`.
+/// spawned): recorded in this boot, the evidence `--kill` needs. Live, so
+/// `--force`.
 fn led(ticket: u64, pgid: i32) -> Holder {
     let start = proc::start_time(pgid).unwrap();
     holder(ticket, "a", pgid as u32, start, Some(pgid as u32), false)
@@ -429,4 +434,357 @@ fn kill_ignores_orphan_samples_after_pgid_reuse() {
     // SAFETY: killing our own spawned child's group.
     unsafe { libc::kill(-pgid, libc::SIGKILL) };
     let _ = child.wait();
+}
+
+/// Which of the processes behind a claim are still there when drop runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Orphan {
+    /// The top command ended; a keeper holds the claim (D16).
+    Kept,
+    /// As `Kept`, and the keeper was killed too.
+    DeadKeeper,
+    /// muzzle was SIGKILLed and its job runs on.
+    DeadMuzzle,
+}
+
+/// A real `muzzle run` of `job`, orphaned as `how`. Returns its holder.
+fn orphaned(env: &Env, how: Orphan, leader: bool, flags: &[&str], job: &[&str]) -> Holder {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_muzzle"));
+    c.arg("run")
+        .args(flags)
+        .arg("--")
+        .args(job)
+        .current_dir(env.path("cwd"))
+        .env("HOME", env.path("home"))
+        .env("XDG_STATE_HOME", env.path("state"))
+        .env("XDG_CONFIG_HOME", env.path("config"))
+        .env(
+            "MUZZLE_UNIT_PREFIX",
+            format!("muzzle-d{}", std::process::id()),
+        )
+        .env_remove("MUZZLE_HOLD")
+        .env_remove("MUZZLE_CLASS")
+        .env_remove("MUZZLE_QUEUE_TIMEOUT")
+        .env_remove("MU_AGENT_NAME")
+        .env_remove("TMUX_PANE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if leader {
+        c.process_group(0);
+    }
+    let mut muzzle = c.spawn().unwrap();
+    let kill = |pid: u32| {
+        // SAFETY: a pid this test started, still unreaped or checked live.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    };
+    let held = || self::held(env).filter(|h| h.pgid.is_some());
+    if how == Orphan::DeadMuzzle {
+        let t = Instant::now();
+        // The job itself is up, not just the group it shares with muzzle.
+        while !held().is_some_and(|h| {
+            proc::group_members(h.pgid.unwrap() as i32)
+                .unwrap()
+                .iter()
+                .any(|&p| p as u32 != muzzle.id())
+        }) {
+            assert!(t.elapsed() < Duration::from_secs(10), "never spawned");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        kill(muzzle.id());
+    }
+    let _ = muzzle.wait().unwrap();
+    let h = held().expect("the claim outlives muzzle");
+    assert_eq!(h.kept, how != Orphan::DeadMuzzle);
+    if how == Orphan::DeadKeeper {
+        kill(h.pid);
+        let t = Instant::now();
+        while proc::is_alive(h.pid as i32, h.start) {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    h
+}
+
+fn held(env: &Env) -> Option<Holder> {
+    env.store().read().unwrap().holders.first().cloned()
+}
+
+/// Makes the claim look as a muzzle before these fields wrote it.
+fn as_v1(env: &Env) {
+    env.store()
+        .update(now_ms(), |s| {
+            s.holders[0].job_procs.clear();
+            s.holders[0].muzzle = None;
+            s.holders[0].boot = None;
+            s.holders[0].unit = None;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// `drop --kill` ends the claim's group and settles the claim: one run line,
+/// drop's, or the keeper's when it saw the group empty first.
+fn assert_kills(env: &Env, h: &Holder, what: &str) {
+    let pgid = h.pgid.unwrap() as i32;
+    let o = env.drop(&["--kill", &h.ticket.to_string()]);
+    let left = proc::group_members(pgid).unwrap();
+    for &p in &left {
+        // SAFETY: a member of the group this test started.
+        unsafe { libc::kill(p, libc::SIGKILL) };
+    }
+    assert_eq!(code(&o), 0, "{what}: {o:?}");
+    assert!(left.is_empty(), "{what}: {left:?} survived");
+    assert!(env.tickets().is_empty(), "{what}");
+    assert_eq!(env.runs().len(), 1, "{what}: {:?}", env.runs());
+}
+
+const BACKGROUNDS: [&str; 3] = ["sh", "-c", "sleep 60 & exit 0"];
+
+/// muzzle-src-core-001: every ordinary orphan was refused, since its
+/// holder's pid is the keeper or a dead muzzle.
+#[test]
+fn kill_ends_an_orphaned_job() {
+    for how in [Orphan::Kept, Orphan::DeadKeeper, Orphan::DeadMuzzle] {
+        for leader in [true, false] {
+            let env = Env::new();
+            let job: &[&str] = match how {
+                Orphan::DeadMuzzle => &["sleep", "60"],
+                _ => &BACKGROUNDS,
+            };
+            let h = orphaned(&env, how, leader, &[], job);
+            assert_kills(&env, &h, &format!("{how:?}, leader {leader}"));
+        }
+    }
+}
+
+/// A `--grace` claim is made after the spawn and has no `MUZZLE_HOLD`.
+#[test]
+fn kill_ends_an_orphaned_grace_job() {
+    let env = Env::new();
+    let flags = ["--grace", "0.1", "--grace-cpu", "0"];
+    let h = orphaned(&env, Orphan::DeadMuzzle, false, &flags, &["sleep", "60"]);
+    assert!(h.grace);
+    assert_kills(&env, &h, "grace");
+}
+
+fn sigkill_group(pgid: i32) {
+    // SAFETY: a group the calling test started and has not reaped.
+    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+}
+
+/// `drop --kill TICKET` exits 125 and leaves the group's `n` processes and
+/// the claim as they were.
+fn assert_refuses(env: &Env, ticket: u64, pgid: i32, n: usize, what: &str) {
+    let o = env.drop(&["--kill", "--force", &ticket.to_string()]);
+    let left = proc::group_members(pgid).unwrap().len();
+    if code(&o) != 125 || left != n {
+        sigkill_group(pgid);
+    }
+    assert_eq!(code(&o), 125, "{what}: {o:?}");
+    assert_eq!(left, n, "{what}");
+    assert_eq!(env.tickets(), [ticket], "{what}");
+    assert!(env.runs().is_empty(), "{what}");
+}
+
+/// A holder an older muzzle wrote records nothing that proves the group: a
+/// live keeper's age and the job's `MUZZLE_HOLD` don't, so it is refused.
+#[test]
+fn kill_refuses_an_orphan_an_older_muzzle_left() {
+    // Not `sleep`: macOS hides the environment of Apple's binaries.
+    let burn = [
+        env!("CARGO_BIN_EXE_muzzle"),
+        "bench",
+        "burn",
+        "--threads",
+        "1",
+        "--cpu-s",
+        "60",
+    ];
+    for (how, job) in [
+        (Orphan::Kept, &BACKGROUNDS[..]),
+        (Orphan::DeadMuzzle, &burn),
+    ] {
+        let env = Env::new();
+        let h = orphaned(&env, how, false, &[], job);
+        as_v1(&env);
+        let pgid = h.pgid.unwrap() as i32;
+        assert_refuses(&env, h.ticket, pgid, 1, &format!("{how:?}"));
+        // Without --kill the claim can still go.
+        assert_eq!(code(&env.drop(&[&h.ticket.to_string()])), 0);
+        assert!(env.tickets().is_empty());
+        sigkill_group(pgid);
+    }
+}
+
+/// A group that took over the pgid under a live keeper is refused whatever
+/// its members' age: older than the keeper, of the same tick, or younger.
+/// So is one whose environment claims the ticket.
+#[test]
+fn kill_refuses_a_group_with_only_age_or_environment_to_show() {
+    let env = Env::new();
+    let mut other = Command::new(env!("CARGO_BIN_EXE_muzzle"))
+        .args(["bench", "burn", "--threads", "1", "--cpu-s", "60"])
+        .env("MUZZLE_HOLD", "8:4000000:1")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pgid = other.id();
+    wait_members(pgid as i32, 1);
+    let born = proc::start_time(pgid as i32).unwrap();
+    let me = std::process::id();
+    let keeper = proc::start_time(me as i32).unwrap();
+    // The live keeper is this process; its stamp can't be faked for a live
+    // one, so the ages around the member's come from a dead one.
+    let mut claims = vec![holder(8, "a", me, keeper, Some(pgid), true)];
+    for start in [born - 1, born, born + 1] {
+        claims.push(holder(8, "a", 4_000_000, start, Some(pgid), true));
+    }
+    let mut token = dead(8, "a", Some(pgid));
+    token.muzzle = Some(ProcId {
+        pid: 4_000_000,
+        start: 1,
+    });
+    claims.push(token);
+    for h in claims {
+        let what = format!("{h:?}");
+        env.seed(vec![h]);
+        assert_refuses(&env, 8, pgid as i32, 1, &what);
+    }
+    sigkill_group(pgid as i32);
+    let _ = other.wait();
+}
+
+/// `job_procs` from another boot may name any process of this one.
+#[test]
+fn kill_refuses_evidence_from_another_boot() {
+    let env = Env::new();
+    let mut child = group();
+    let pgid = child.id() as i32;
+    wait_members(pgid, 3);
+    let mut h = dead(7, "a", Some(pgid as u32));
+    h.job_procs = vec![proc::identify(pgid).unwrap()];
+    for boot in [None, Some("another".to_string())] {
+        let what = format!("{boot:?}");
+        h.boot = boot;
+        env.seed(vec![h.clone()]);
+        assert_refuses(&env, 7, pgid, 3, &what);
+    }
+    // The same record from this boot is proof.
+    h.boot = proc::boot_id();
+    env.seed(vec![h]);
+    let o = env.drop(&["--kill", "7"]);
+    assert_eq!(code(&o), 0, "{o:?}");
+    let _ = child.wait();
+    assert!(proc::group_members(pgid).unwrap().is_empty());
+}
+
+/// The keeper records the survivors muzzle listed before it reaped the top
+/// command, not the top command or what it finds itself.
+#[test]
+fn a_handoff_records_the_surviving_members() {
+    for leader in [true, false] {
+        let env = Env::new();
+        let h = orphaned(&env, Orphan::Kept, leader, &[], &BACKGROUNDS);
+        let pgid = h.pgid.unwrap() as i32;
+        assert_eq!(h.boot, proc::boot_id());
+        assert_eq!(h.job_procs, proc::group_ids(pgid).unwrap(), "{leader}");
+        assert_eq!(h.job_procs.len(), 1, "{leader}");
+        assert_kills(&env, &h, &format!("leader {leader}"));
+    }
+}
+
+/// A worker that forks in its SIGTERM handler and exits leaves a process the
+/// first listing didn't have. It is killed if drop saw it beside its parent;
+/// if not, nothing proves it the job's, and the claim must stay.
+#[test]
+fn kill_never_drops_the_claim_over_a_process_forked_on_sigterm() {
+    for (linger, sure) in [("sleep 0.5; ", true), ("", false)] {
+        let env = Env::new();
+        let ready = env.path("ready");
+        let mut child = slow_spawn(&format!(
+            "trap 'sleep 60 & {linger}exit 0' TERM; touch {}; while :; do sleep 0.1; done",
+            ready.display()
+        ));
+        wait_for(&ready);
+        let pgid = child.id() as i32;
+        env.seed(vec![led(7, pgid)]);
+        let o = env.drop(&["--kill", "--force", "7"]);
+        let left = proc::group_members(pgid).unwrap();
+        if !left.is_empty() {
+            sigkill_group(pgid);
+        }
+        let _ = child.wait();
+        match code(&o) {
+            0 => {
+                assert!(left.is_empty(), "{left:?} left without a claim: {o:?}");
+                assert!(env.tickets().is_empty());
+                assert_eq!(env.runs().len(), 1);
+            }
+            125 if !sure => {
+                assert!(!left.is_empty(), "{o:?}");
+                assert_eq!(env.tickets(), [7]);
+                assert!(env.runs().is_empty());
+                assert!(String::from_utf8_lossy(&o.stderr).contains("claim kept"));
+            }
+            _ => panic!("{o:?}"),
+        }
+    }
+}
+
+/// The SIGKILL goes member by member, and ends a job that ignores SIGTERM
+/// and forks meanwhile.
+#[test]
+fn kill_ends_a_job_that_keeps_forking() {
+    let env = Env::new();
+    let ready = env.path("ready");
+    let mut child = slow_spawn(&format!(
+        "trap '' TERM; touch {}; while :; do sleep 0.05 & sleep 0.01; done",
+        ready.display()
+    ));
+    wait_for(&ready);
+    let pgid = child.id() as i32;
+    env.seed(vec![led(7, pgid)]);
+    let o = env.drop(&["--kill", "--force", "7"]);
+    let left = proc::group_members(pgid).unwrap();
+    if !left.is_empty() {
+        sigkill_group(pgid);
+    }
+    let _ = child.wait();
+    assert_eq!(code(&o), 0, "{o:?}");
+    assert!(left.is_empty(), "{left:?}");
+    assert!(env.tickets().is_empty());
+}
+
+/// On Linux a job's processes that left its group are still in its scope.
+/// They are gone when drop releases the claim, also those that ignore the
+/// SIGTERM and outlive the group.
+#[test]
+fn kill_ends_what_left_the_group_through_the_scope() {
+    if !proc::systemd_user_reachable() {
+        eprintln!("skipped: no systemd user manager");
+        return;
+    }
+    for trap in ["", "trap \"\" TERM; "] {
+        let env = Env::new();
+        let pid_file = env.path("away");
+        let away = format!(
+            "setsid sh -c '{trap}echo $$ > {0}.tmp; mv {0}.tmp {0}; exec sleep 60' & sleep 60",
+            pid_file.display()
+        );
+        let h = orphaned(&env, Orphan::DeadMuzzle, false, &[], &["sh", "-c", &away]);
+        wait_for(&pid_file);
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let start = proc::start_time(pid).unwrap();
+        assert!(h.unit.is_some());
+        assert_kills(&env, &h, &format!("scoped, {trap:?}"));
+        // At once: the claim is gone, so the job has to be.
+        assert!(!proc::is_alive(pid, start), "{trap:?}: {pid} survived");
+    }
 }

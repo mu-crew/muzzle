@@ -546,6 +546,42 @@ fn doctor_exits_125_on_an_unreadable_state_file() {
     assert!(t.contains("schema v99"), "{t}");
 }
 
+/// muzzle-src-core-002: doctor moved a corrupt state file aside and then
+/// reported the empty queue as healthy.
+#[test]
+fn doctor_reports_a_corrupt_state_file_and_leaves_it_alone() {
+    let env = Env::new();
+    let dir = env.path("state/muzzle");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state.json");
+    let corrupt_copies = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("corrupt")
+            })
+            .count()
+    };
+    for bytes in [&br#"{"v":1,"next_ticket":7,"hol"#[..], b"\xff\xfe", b"[]"] {
+        std::fs::write(&state, bytes).unwrap();
+        for args in [&["doctor"][..], &["doctor", "--json"]] {
+            let out = env.output(args);
+            assert_eq!(out.status.code(), Some(125), "{args:?}: {out:?}");
+            let t = String::from_utf8(out.stdout).unwrap();
+            assert!(t.contains("state.json unreadable"), "{t}");
+            assert!(t.contains("is corrupt"), "{t}");
+            assert_eq!(std::fs::read(&state).unwrap(), bytes);
+            assert_eq!(corrupt_copies(), 0);
+        }
+    }
+    // The queue still recovers by itself, and doctor is happy after it.
+    let out = env.output(&["run", "--slots", "1", "--", "true"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(corrupt_copies(), 1);
+    assert_eq!(env.output(&["doctor"]).status.code(), Some(0));
+}
+
 #[test]
 fn doctor_ignores_files_pi_does_not_load() {
     // Reviewer repro (sd_pi_ext_prefix).

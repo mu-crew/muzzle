@@ -104,13 +104,14 @@ pub(super) fn round3(x: f64) -> f64 {
 }
 
 /// G2: the `runs.jsonl` line of a run refused behind its caller's own
-/// orphaned claim. It never waited or ran.
-pub(super) fn overlap_record(claim: &Claim, budget: Option<u32>) -> RunRecord {
+/// orphaned claim. It never waited or ran. `slots` is what it would have
+/// held, capped to the budget (D8), as every other line's.
+pub(super) fn overlap_record(claim: &Claim, budget: u32) -> RunRecord {
     RunRecord {
         v: 1,
         end: admit::rfc3339(now_ms()),
         rule: claim.rule.clone(),
-        slots: claim.slots,
+        slots: admit::cap(claim.slots, budget),
         class: claim.class,
         cfg: claim.cfg.clone(),
         agent: claim.agent.clone(),
@@ -125,7 +126,7 @@ pub(super) fn overlap_record(claim: &Claim, budget: Option<u32>) -> RunRecord {
         enforced: false,
         nested: false,
         kept: false,
-        budget,
+        budget: Some(budget),
         enforced_reason: None,
         load1: None,
         held: None,

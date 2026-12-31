@@ -160,6 +160,20 @@ pub(super) fn scope_outcome(unit: &str) -> Show {
     }
 }
 
+/// The scope's CPU seconds and peak bytes: the larger of the last sample and
+/// systemd's final figures, or whichever there is. Both only grow, and a
+/// scope can end between samples or before the first one.
+pub(super) fn scope_figures(
+    last: Option<CgroupFigures>,
+    show: &Show,
+) -> (Option<f64>, Option<u64>) {
+    let cpu_s = last.map(|f| f.cpu_s).into_iter().chain(show.cpu_s);
+    (
+        cpu_s.reduce(f64::max),
+        last.and_then(|f| f.mem_peak_bytes).max(show.peak),
+    )
+}
+
 pub(super) fn systemd_version(text: &str) -> Option<u32> {
     text.split_whitespace().nth(1)?.parse().ok()
 }
@@ -198,6 +212,39 @@ mod tests {
         assert!((s.cpu_s.unwrap() - 0.038927).abs() < 1e-9);
         let gone = parse_show("ActiveState=inactive\nResult=success\nCPUUsageNSec=[not set]\n");
         assert_eq!((gone.cpu_s, gone.peak), (None, None));
+    }
+
+    /// muzzle-src-report-run-001: the keeper kept a stale sample over the
+    /// final figures, and dropped them when it had no sample at all.
+    #[test]
+    fn figures_are_the_larger_of_sample_and_final() {
+        let sample = |cpu_s, mem_peak_bytes| {
+            Some(CgroupFigures {
+                cpu_s,
+                mem_peak_bytes,
+                oom_kills: 0,
+            })
+        };
+        let show = |cpu_s, peak| Show {
+            cpu_s,
+            peak,
+            ..Show::default()
+        };
+        let (small, big) = (Some(8 << 20), Some(64 << 20));
+        for (last, end, want) in [
+            // The final figures are newer.
+            (sample(1.0, small), show(Some(3.0), big), (Some(3.0), big)),
+            // No sample was taken: they are all there is.
+            (None, show(Some(3.0), big), (Some(3.0), big)),
+            // A collected scope reports nothing: the sample stands.
+            (sample(1.0, small), show(None, None), (Some(1.0), small)),
+            (sample(4.0, big), show(Some(3.0), small), (Some(4.0), big)),
+            // A kernel without memory.peak still has systemd's.
+            (sample(4.0, None), show(None, small), (Some(4.0), small)),
+            (None, show(None, None), (None, None)),
+        ] {
+            assert_eq!(scope_figures(last, &end), want, "{last:?} {end:?}");
+        }
     }
 
     #[test]

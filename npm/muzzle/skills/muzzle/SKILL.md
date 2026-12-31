@@ -118,9 +118,10 @@ muzzle drop --kill 42     # also SIGTERM, up to 5 s, SIGKILL verified survivors
 
 Recover with `drop`, never by editing `state.json` or skipping muzzle. Plain
 `drop` frees the slots but leaves the processes running. `--kill` signals
-only current-user group members verified by pid and start time (not drop's
-own group); for a container scope it stops the scope if reachable, otherwise
-it releases the claim and warns the workload could not be stopped.
+only processes it verified as the claim's (not drop's own group), and stops a
+systemd or container scope through systemd. When it can't verify them, or the
+job isn't gone in the end, it exits 125 and keeps the claim; plain `drop`
+still frees the slots.
 
 ## Escape options
 

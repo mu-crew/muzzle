@@ -354,9 +354,15 @@ muzzle drop --kill 42     # SIGTERM, up to 5 s, SIGKILL verified survivors first
 ```
 
 `--kill` needs a spawned job and signals only current-user group members it
-verified by pid and start time, never drop's own group. For a container
-scope it stops the scope if reachable; otherwise it releases the claim and
-warns the workload could not be stopped. Drops log `killed: "dropped"`.
+verified by pid and start time, never drop's own group; a run in a systemd
+scope is ended through its scope. It works for kept and dead-muzzle claims
+alike, but exits 125 and signals nothing when it can't tell the claim's job
+from something that reused its number, which includes every claim from before
+a reboot or from a muzzle older than this. It also exits 125, and keeps the
+claim, when the job isn't gone in the end: its group or its scope still has
+processes, or a container's scope can't be stopped. `drop` without `--kill`
+always frees the slots. If the keeper sees the job end first, it logs the run
+itself and drop says `already released`. Drops log `killed: "dropped"`.
 
 ### Heredocs, throwaway scripts, and retroactive `--grace`
 

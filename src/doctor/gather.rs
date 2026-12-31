@@ -252,7 +252,9 @@ pub(super) fn gather() -> Facts {
     let (state_dir, state_writable, state_readable, stored) = match Store::open_default() {
         Ok(store) => {
             let w = writable(store.dir());
-            let (readable, stored) = match store.read() {
+            // Not `read`, which would move a corrupt file aside and report
+            // the empty queue that leaves.
+            let (readable, stored) = match store.inspect() {
                 Ok(s) => (Ok(()), s.live_budget(crate::status::now_ms())),
                 Err(e) => (Err(format!("{e:#}")), None),
             };

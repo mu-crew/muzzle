@@ -165,9 +165,44 @@ pub struct Holder {
     /// `muzzle run` (D17).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grace: bool,
+    /// G4: processes known to be the job's, recorded while its group's
+    /// number could not have been reused: the top command at spawn, the
+    /// surviving members at a keeper handoff, before the top command was
+    /// reaped. One of them still in `pgid` proves the group is this claim's.
+    /// Unlike `orphan_procs`, which any waiter samples by bare pgid.
+    /// Added field: empty in a state file an older muzzle wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub job_procs: Vec<ProcId>,
+    /// G4: the muzzle that spawned the job, set when a keeper takes over
+    /// `pid` and `start`: the scope's name still carries it. Added field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muzzle: Option<ProcId>,
+    /// G4: the boot ([`crate::proc::boot_id`]) `job_procs`, `muzzle` and
+    /// `unit` were recorded in. In another boot the same pid and start can
+    /// be any process, so without a match they are no evidence. Added field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+    /// G4: the scope the job was started in, for every run that has one, so
+    /// `muzzle drop --kill` can end the job through it. `scope` is set only
+    /// for a container run, where it also keeps the claim held. Added field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Capped to the budget at admission (D8).
     #[serde(flatten)]
     pub claim: Claim,
+}
+
+/// One process: a recycled pid has another `start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcId {
+    pub pid: u32,
+    pub start: u64,
+}
+
+/// The `MUZZLE_HOLD` value a job under `ticket` inherits from `muzzle`
+/// (D17).
+pub fn hold_token(ticket: u64, muzzle: ProcId) -> String {
+    format!("{ticket}:{}:{}", muzzle.pid, muzzle.start)
 }
 
 /// G1: one group member's CPU at a sample. `(pid, start)` identifies the
@@ -361,6 +396,18 @@ impl State {
     }
 }
 
+/// What [`Store::parse`] found in `state.json`.
+enum Parsed {
+    State(Box<State>),
+    Corrupt(serde_json::Error),
+}
+
+impl Default for Parsed {
+    fn default() -> Self {
+        Parsed::State(Box::default())
+    }
+}
+
 /// The state directory and its two files.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -409,10 +456,24 @@ impl Store {
         Ok(file)
     }
 
-    /// Reads the state under the lock, without writing (`status`).
+    /// Reads the state under the lock. Writes nothing, but moves a corrupt
+    /// file aside as every update does.
     pub fn read(&self) -> anyhow::Result<State> {
         let _lock = self.lock()?;
         self.load()
+    }
+
+    /// [`Store::read`] that leaves a corrupt file where it is and says so
+    /// in the error: for `doctor`, which must not change what it checks.
+    pub fn inspect(&self) -> anyhow::Result<State> {
+        let _lock = self.lock()?;
+        match self.parse()? {
+            Parsed::State(state) => Ok(*state),
+            Parsed::Corrupt(e) => bail!(
+                "{} is corrupt ({e}); the next `muzzle run` moves it aside and starts from an empty queue",
+                self.state_path().display()
+            ),
+        }
     }
 
     /// One locked read-modify-write. `f` runs with the lock held; when it
@@ -525,18 +586,44 @@ impl Store {
         Ok(true)
     }
 
+    /// The state, with a corrupt file moved aside.
     fn load(&self) -> anyhow::Result<State> {
+        let e = match self.parse()? {
+            Parsed::State(state) => return Ok(*state),
+            Parsed::Corrupt(e) => e,
+        };
+        // A file nobody can parse would fail every update and wedge the
+        // queue until a human deletes it. It can only come from a host
+        // crash (or a hand edit), after which every pid in it is dead, so
+        // start over and keep the bad file for inspection.
+        let path = self.state_path();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let aside = self.dir.join(format!("state.json.corrupt-{ts}"));
+        fs::rename(&path, &aside).with_context(|| format!("moving aside {}", path.display()))?;
+        eprintln!(
+            "muzzle: warning: {} is unreadable ({e}); moved to {} and starting from an empty queue",
+            path.display(),
+            aside.display()
+        );
+        Ok(State::default())
+    }
+
+    /// Reads `state.json` and changes nothing. A missing or empty file is
+    /// the default state; a newer schema is an error, not corruption.
+    fn parse(&self) -> anyhow::Result<Parsed> {
         let path = self.state_path();
         // Bytes, not a String: a crash-torn file can hold invalid UTF-8,
         // which must take the corrupt branch below rather than fail every
         // update.
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Parsed::default()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         if bytes.trim_ascii().is_empty() {
-            return Ok(State::default());
+            return Ok(Parsed::default());
         }
         // Probe `v` before the full parse: a newer schema may have changed
         // shape so it fails to parse as ours, and it must be refused, not
@@ -554,32 +641,14 @@ impl Store {
                 serde_json::from_slice::<State>(&bytes).map(Ok)
             }
         });
-        let state: State = match parsed {
-            Ok(Ok(state)) => state,
+        match parsed {
+            Ok(Ok(state)) => Ok(Parsed::State(Box::new(state))),
             Ok(Err(v)) => bail!(
                 "{} has schema v{v}, this muzzle reads up to v{SCHEMA_VERSION}",
                 path.display()
             ),
-            // A file nobody can parse would fail every update and wedge the
-            // queue until a human deletes it. It can only come from a host
-            // crash (or a hand edit), after which every pid in it is dead,
-            // so start over and keep the bad file for inspection.
-            Err(e) => {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let aside = self.dir.join(format!("state.json.corrupt-{ts}"));
-                fs::rename(&path, &aside)
-                    .with_context(|| format!("moving aside {}", path.display()))?;
-                eprintln!(
-                    "muzzle: warning: {} is unreadable ({e}); moved to {} and starting from an empty queue",
-                    path.display(),
-                    aside.display()
-                );
-                return Ok(State::default());
-            }
-        };
-        Ok(state)
+            Err(e) => Ok(Parsed::Corrupt(e)),
+        }
     }
 
     /// Temp file, fsync, rename, so a crashed writer or a host crash leaves
@@ -1185,6 +1254,10 @@ mod tests {
             orphan_sample_ms: None,
             orphan_procs: None,
             grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
+            boot: None,
+            unit: None,
             claim: Claim {
                 slots: 1,
                 class: Class::Normal,
@@ -1234,6 +1307,10 @@ mod tests {
             orphan_sample_ms: None,
             orphan_procs: None,
             grace: false,
+            job_procs: Vec::new(),
+            muzzle: None,
+            boot: None,
+            unit: None,
             claim: claim(1),
         });
         // Omitted when false, so an older muzzle's file is unchanged.

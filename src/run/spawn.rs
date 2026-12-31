@@ -16,6 +16,7 @@ use super::{Heartbeat, KILL_GRACE, POLL, TICK, take_signal};
 use crate::cli::RunArgs;
 use crate::exit;
 use crate::proc::{self, Pid};
+use crate::state::ProcId;
 
 /// Who gets a signal meant for the job.
 #[derive(Clone, Copy)]
@@ -62,6 +63,24 @@ impl Target {
         if !(tty && matches!(self, Target::GroupButMe { .. })) {
             self.signal(sig);
         }
+    }
+
+    /// G4: [`Target::others`] with their start stamps, for the holder. Call
+    /// it only while the group's number can't be reused: until the top
+    /// command is reaped. Any subset proves the group, so `state.json` keeps
+    /// at most 64; none when the group can't be listed.
+    pub(super) fn identify(self) -> Vec<ProcId> {
+        let (pgid, me) = match self {
+            Target::Group(pgid) => (pgid, None),
+            Target::GroupButMe { pgid, me } => (pgid, Some(me as u32)),
+            Target::Child(_) => return Vec::new(),
+        };
+        proc::group_ids(pgid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| Some(m.pid) != me)
+            .take(64)
+            .collect()
     }
 
     /// Live members other than muzzle; empty for a nested child.
@@ -360,7 +379,10 @@ impl Launches {
 
 /// Wait for the top command, forwarding signals, enforcing the deadline and
 /// sampling the scope, and beating for the holder if there is one. Returns
-/// its status and rusage once reaped.
+/// its status once it has exited, but leaves it unreaped: its zombie keeps
+/// the job's pgid from being reused until the caller has decided on, and
+/// recorded, what the group left behind (G4). The caller then reaps it with
+/// [`proc::wait_child`].
 pub(super) fn supervise(
     pid: Pid,
     target: Target,
@@ -368,11 +390,11 @@ pub(super) fn supervise(
     mut sampler: Option<&mut Sampler>,
     mut beat: Option<&mut Heartbeat>,
     mut launches: Option<&mut Launches>,
-) -> anyhow::Result<(ExitStatus, proc::Rusage)> {
+) -> anyhow::Result<ExitStatus> {
     let started = Instant::now();
     loop {
         match proc::poll_child(pid).context("waiting for the command")? {
-            proc::ChildState::Exited(status, ru) => return Ok((status, ru)),
+            proc::ChildState::Exited(status) => return Ok(status),
             proc::ChildState::Stopped(sig) => {
                 if let Some(why) = terminal_stop(target, sig, deadline) {
                     deadline.fire(target, why);
@@ -451,7 +473,9 @@ pub(super) fn run_nested(
     let pid = child.id() as Pid;
     let target = Target::Child(pid);
     let mut deadline = Deadline::new(run_timeout);
-    let (status, _) = supervise(pid, target, &mut deadline, None, None, None)?;
+    let status = supervise(pid, target, &mut deadline, None, None, None)?;
+    // Nothing is recorded for a nested run, so nothing needs the zombie.
+    proc::wait_child(pid).context("reaping the command")?;
     // D18's grace applies to the nested job's leftovers as to a group.
     deadline.drain(target, None, None, None);
     proc::reap_adopted(pid);
@@ -572,6 +596,30 @@ mod tests {
         // A pid gone before its stamp is read still counts, once.
         l.see(vec![14], |_| None);
         assert_eq!(l.count, 6);
+    }
+
+    /// G4: once the top command has exited, and until it is reaped, the
+    /// survivors can be listed for certain: nothing can take over the pgid.
+    #[test]
+    #[allow(clippy::zombie_processes)] // reaped by `wait_child`
+    fn supervise_leaves_the_top_command_to_pin_its_group() {
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & exit 3"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as Pid;
+        let target = Target::Group(pid);
+        let mut deadline = Deadline::new(None);
+        let status = supervise(pid, target, &mut deadline, None, None, None).unwrap();
+        let left = target.identify();
+        // SAFETY: the group is this test's; its leader is unreaped.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        assert_eq!(status.code(), Some(3));
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_ne!(left[0].pid, pid as u32, "the zombie is no survivor");
+        let (reaped, _) = proc::wait_child(pid).expect("still there to reap");
+        assert_eq!(reaped.code(), Some(3));
     }
 
     #[test]

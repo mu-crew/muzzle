@@ -283,6 +283,157 @@ fn bad_window_and_speed_exit_2() {
     }
 }
 
+/// muzzle-src-core-003: `--out` may be any directory, and bench run removed
+/// what was there under the names it writes.
+#[test]
+fn an_out_dir_with_foreign_entries_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = one_call(dir.path(), "gate", "worker", 0.1);
+    let run = |out: &Path, extra: &[&str]| {
+        let mut args = vec!["bench", "run", trace.to_str().unwrap(), "--mode", "none"];
+        args.extend(["--out", out.to_str().unwrap()]);
+        args.extend(extra);
+        muzzle(dir.path(), &args)
+    };
+    let list = |d: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    for name in [
+        "state",
+        "reports",
+        "runs.jsonl",
+        "probe-repo",
+        "result.json",
+    ] {
+        let out = dir.path().join(format!("mine-{name}"));
+        let mine = out.join(name);
+        // A directory's contents or a file, whichever bench would use.
+        let file = if name.contains('.') {
+            mine
+        } else {
+            mine.join("keep")
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        let o = run(&out, &[]);
+        assert_eq!(o.status.code(), Some(2), "{name}: {o:?}");
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(err.contains(name) && err.contains("--out"), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(list(&out), [name], "nothing was added");
+    }
+
+    // Other files don't matter, and a second run replaces the first's.
+    let out = dir.path().join("reused");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("notes.md"), "mine").unwrap();
+    assert!(run(&out, &[]).status.success());
+    std::fs::write(out.join("runs.jsonl"), "stale").unwrap();
+    // A bad tier 2 config fails before the earlier results go.
+    let o = run(&out, &["--tier", "real", "--real", "/nonexistent.toml"]);
+    assert!(!o.status.success());
+    assert!(out.join("runs.jsonl").exists());
+    let o = run(&out, &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!out.join("runs.jsonl").exists());
+    assert_eq!(
+        std::fs::read_to_string(out.join("notes.md")).unwrap(),
+        "mine"
+    );
+}
+
+/// A link under a name bench writes leads somewhere that isn't bench's, even
+/// beside a genuine marker; as the marker it proves nothing.
+#[test]
+fn an_out_dir_with_links_is_refused_and_their_targets_untouched() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let trace = one_call(dir.path(), "gate", "worker", 0.1);
+    let mine = dir.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("keep"), "mine").unwrap();
+    for name in [
+        ".muzzle-bench",
+        "state",
+        "reports",
+        "runs.jsonl",
+        "probe-repo",
+        "result.json",
+        "summary.md",
+    ] {
+        let out = dir.path().join(format!("out-{name}"));
+        std::fs::create_dir(&out).unwrap();
+        // A link to a file, to a directory, or to nothing.
+        for target in [mine.join("keep"), mine.clone(), mine.join("new")] {
+            if name != ".muzzle-bench" {
+                std::fs::write(out.join(".muzzle-bench"), "").unwrap();
+            }
+            symlink(&target, out.join(name)).unwrap();
+            let args = ["bench", "run", trace.to_str().unwrap(), "--mode", "none"];
+            let args = [&args[..], &["--out", out.to_str().unwrap()]].concat();
+            let o = muzzle(dir.path(), &args);
+            assert_eq!(o.status.code(), Some(2), "{name} -> {target:?}: {o:?}");
+            assert!(String::from_utf8_lossy(&o.stderr).contains(name), "{o:?}");
+            assert_eq!(std::fs::read_link(out.join(name)).unwrap(), target);
+            assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 1, "{name}");
+            assert_eq!(std::fs::read_to_string(mine.join("keep")).unwrap(), "mine");
+            std::fs::remove_file(out.join(name)).unwrap();
+        }
+    }
+}
+
+/// Another run in the same `--out` would clear the state and results of the
+/// one that is still replaying.
+#[test]
+fn an_out_dir_in_use_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = one_call(dir.path(), "gate", "worker", 0.1);
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join(".muzzle-bench"), "").unwrap();
+    std::fs::write(out.join("runs.jsonl"), "the other's").unwrap();
+    let args = ["bench", "run", trace.to_str().unwrap(), "--mode", "none"];
+    let args = [&args[..], &["--out", out.to_str().unwrap()]].concat();
+    let other = std::fs::File::open(&out).unwrap();
+    other.lock().unwrap();
+    let o = muzzle(dir.path(), &args);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("another bench run"));
+    let runs = std::fs::read_to_string(out.join("runs.jsonl")).unwrap();
+    assert_eq!(runs, "the other's");
+    drop(other);
+    assert!(muzzle(dir.path(), &args).status.success());
+    assert!(out.join("result.json").exists());
+}
+
+/// muzzle-src-core-004: 1e30 is finite but no `Duration`; the conversion
+/// panicked after the first sample.
+#[test]
+fn times_out_of_duration_range_exit_2_before_any_work() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["1e30", "inf", "nan", "-1"] {
+        let interval = format!("--interval={bad}");
+        let o = muzzle(dir.path(), &["bench", "probe", "--samples", "2", &interval]);
+        assert_eq!(o.status.code(), Some(2), "{bad}: {o:?}");
+        assert!(o.stdout.is_empty(), "{bad}: {o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("--interval"));
+    }
+    let trace = fixture("tiny-trace.jsonl");
+    let out = dir.path().join("out");
+    let args = ["bench", "run", trace.to_str().unwrap(), "--speed", "1e-30"];
+    let o = muzzle(
+        dir.path(),
+        &[&args[..], &["--out", out.to_str().unwrap()]].concat(),
+    );
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(!out.exists());
+}
+
 #[test]
 fn probe_appends_one_line_per_sample() {
     let dir = tempfile::tempdir().unwrap();

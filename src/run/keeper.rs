@@ -4,20 +4,21 @@ use std::time::Instant;
 
 use anyhow::bail;
 
-use super::job::{Ending, Job};
+use super::job::{Ending, Job, copy_evidence};
 use super::report::Measured;
-use super::scope::{Sampler, mb, scope_outcome};
+use super::scope::{Sampler, mb, scope_figures, scope_outcome};
 use super::spawn::{Launches, Target};
 use super::{POLL, ProcLive, now_ms};
 use crate::admit;
 use crate::proc::{self, Pid};
-use crate::state::Killed;
+use crate::state::{Killed, ProcId};
 
 impl Job<'_> {
     /// D16 keeper: fork a detached process that takes over the holder entry
     /// and releases it once the job's group is empty. Returns in the parent
     /// once the keeper owns the entry, so the caller gets the top command's
-    /// status at once.
+    /// status at once. `self.holder.job_procs` is what the group is known by
+    /// from here on (G4).
     pub(super) fn hand_off(
         &self,
         target: Target,
@@ -107,9 +108,17 @@ impl Job<'_> {
             let Some(h) = s.holder_mut(self.ticket) else {
                 return Ok(None);
             };
+            h.muzzle = Some(ProcId {
+                pid: self.me,
+                start: self.my_start,
+            });
             h.pid = kpid;
             h.start = kstart;
             h.kept = true;
+            // G4: listed by muzzle before it reaped the top command. Never
+            // by the keeper: muzzle may be gone by now, the group empty and
+            // its number another's.
+            copy_evidence(h, &self.holder);
             // G1: the orphan clock starts at the handoff.
             h.orphan_since_ms = Some(now_ms());
             Ok(Some(Vec::new()))
@@ -155,17 +164,14 @@ impl Job<'_> {
         let (mut cpu_s, mut peak) = (None, None);
         if let Some(s) = &sampler {
             let show = scope_outcome(unit);
-            if let Some(f) = s.last {
-                cpu_s = Some(f.cpu_s.max(show.cpu_s.unwrap_or(0.0)));
-                peak = f.mem_peak_bytes.or(show.peak).map(mb);
-            }
+            (cpu_s, peak) = scope_figures(s.last, &show);
             if show.result == "oom-kill" || s.last.is_some_and(|f| f.oom_kills > 0) {
                 ending.killed = Some(Killed::Oom);
             }
         }
         let m = Measured {
             cpu_s,
-            mem_peak_mb: peak,
+            mem_peak_mb: peak.map(mb),
             procs: Some(launches.count),
         };
         let _ = self.release(ran_s, &ending, m, true);

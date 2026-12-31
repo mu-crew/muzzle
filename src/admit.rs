@@ -306,6 +306,10 @@ fn into_holder(w: Waiter, now_ms: u64, budget: u32) -> Holder {
         orphan_sample_ms: None,
         orphan_procs: None,
         grace: false,
+        job_procs: Vec::new(),
+        muzzle: None,
+        boot: None,
+        unit: None,
         claim,
     }
 }
