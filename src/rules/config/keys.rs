@@ -8,7 +8,7 @@ pub(super) fn expand_tilde(s: &str) -> PathBuf {
     if s == "~" {
         home()
     } else if let Some(rest) = s.strip_prefix("~/") {
-        home().join(rest)
+        home().join(rest.trim_start_matches('/'))
     } else {
         PathBuf::from(s)
     }
@@ -36,7 +36,11 @@ pub(crate) fn canonical_key(key: &str) -> Option<PathBuf> {
     if !p.is_absolute() {
         return None;
     }
-    Some(canonical_prefix(&normalise(&p)))
+    // Resolve symlinks before collapsing `..` when the path exists (P1).
+    Some(
+        p.canonicalize()
+            .unwrap_or_else(|_| canonical_prefix(&normalise(&p))),
+    )
 }
 
 /// Canonicalises the longest existing ancestor of an already normalised
@@ -63,6 +67,20 @@ pub(crate) fn canonical_prefix(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_tilde_and_symlink_parent() {
+        assert_eq!(expand_tilde("~//directory"), expand_tilde("~/directory"));
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        std::fs::create_dir_all(parent.join("child")).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(parent.join("child"), &link).unwrap();
+        assert_eq!(
+            canonical_key(&format!("{}/..", link.display())),
+            Some(parent.canonicalize().unwrap())
+        );
+    }
 
     #[test]
     fn a_key_follows_symlinks_whether_or_not_it_exists() {

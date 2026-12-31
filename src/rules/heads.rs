@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use super::pattern::Pattern;
 use super::shell::{
@@ -137,10 +138,12 @@ fn analyse(text: &str, cwd: Option<PathBuf>) -> Analysis {
         insp: Vec::new(),
         bodies: Vec::new(),
         inspected: false,
-        cwd,
-        rel: Some(PathBuf::new()),
-        vars: HashMap::new(),
-        written: Vec::new(),
+        read_files: cwd.is_some(),
+        locals: Rc::new(Locals {
+            cwd: Some(cwd.unwrap_or_default()),
+            vars: HashMap::new(),
+        }),
+        written: HashMap::new(),
         files: 0,
         bytes: 0,
         seen: HashSet::new(),
@@ -247,6 +250,14 @@ enum Lang {
     Node,
 }
 
+/// Shell-local state inherited by a subshell or command substitution.
+#[derive(Clone)]
+struct Locals {
+    /// An empty path for pure callers, or `None` after an unknown cd.
+    cwd: Option<PathBuf>,
+    vars: HashMap<String, String>,
+}
+
 /// One evaluation: the heads found so far and the H1-H3 state.
 struct Walk {
     out: Vec<Vec<String>>,
@@ -254,16 +265,11 @@ struct Walk {
     bodies: Vec<String>,
     /// Heads pushed now come from an inspected body.
     inspected: bool,
-    /// Where relative script paths resolve; `None` reads no files.
-    cwd: Option<PathBuf>,
-    /// The effective directory relative to where the text started, folded
-    /// (`None` once a `cd` can't be told): written files are keyed by it,
-    /// so `cat > f; cd sub; bash f` are two files (H1.3).
-    rel: Option<PathBuf>,
-    /// Literal assignments of the shell text being walked (H1.3).
-    vars: HashMap<String, String>,
-    /// `(path, body)` of heredocs `cat`/`tee` wrote in this text (H1.3).
-    written: Vec<(String, String)>,
+    read_files: bool,
+    locals: Rc<Locals>,
+    /// Files written in the text (H1.3). An unknown body still shadows
+    /// the previous contents after a truncating redirect.
+    written: HashMap<PathBuf, Option<String>>,
     files: u32,
     bytes: usize,
     /// `(dev, ino)` of files read: a script that sources itself ends here.
@@ -280,17 +286,25 @@ impl Walk {
         if depth > MAX_DEPTH {
             return;
         }
-        // Assignments, written files and `cd` belong to one shell string.
-        let cwd = self.cwd.clone();
-        let rel = self.rel.clone();
-        let vars = std::mem::take(&mut self.vars);
+        let locals = Rc::clone(&self.locals);
         let written = std::mem::take(&mut self.written);
-        for c in shell::commands_full(text) {
+        let (commands, parents) = shell::commands_full(text);
+        let mut states = vec![None; parents.len()];
+        for c in commands {
+            self.locals = states[c.scope].take().unwrap_or_else(|| {
+                let mut parent = c.scope;
+                while parent != 0 {
+                    parent = parents[parent];
+                    if let Some(state) = &states[parent] {
+                        return Rc::clone(state);
+                    }
+                }
+                Rc::clone(&locals)
+            });
             self.command(&c, depth);
+            states[c.scope] = Some(Rc::clone(&self.locals));
         }
-        self.cwd = cwd;
-        self.rel = rel;
-        self.vars = vars;
+        self.locals = locals;
         self.written = written;
     }
 
@@ -303,6 +317,7 @@ impl Walk {
 
     fn command(&mut self, c: &Cmd, depth: u8) {
         let stripped = strip_prefix(&c.words);
+        self.register_writes(c, stripped);
         let Some(first) = stripped.first() else {
             // Only assignments: `f=/tmp/x.sh`. A value with `$` or a glob
             // isn't known, so it forgets the name.
@@ -314,10 +329,12 @@ impl Walk {
                     let value = (!c.dynamic.contains(&i)).then(|| self.expand(value));
                     match value.flatten() {
                         Some(v) if !v.contains(['$', '*', '?', '`', '~']) => {
-                            self.vars.insert(name.to_string(), v);
+                            Rc::make_mut(&mut self.locals)
+                                .vars
+                                .insert(name.to_string(), v);
                         }
                         _ => {
-                            self.vars.remove(name);
+                            Rc::make_mut(&mut self.locals).vars.remove(name);
                         }
                     }
                 }
@@ -325,9 +342,10 @@ impl Walk {
             return;
         };
         if first == "cd" {
-            self.cd(&stripped[1..]);
+            let args_start = c.words.len() - stripped.len() + 1;
+            let dynamic = c.dynamic.iter().any(|&i| i >= args_start);
+            self.cd(if dynamic { &[] } else { &stripped[1..] });
         }
-        self.register_writes(c, stripped);
         self.heads(&c.words, c.stdin.as_deref(), depth);
     }
 
@@ -337,14 +355,15 @@ impl Walk {
         let dir = dir
             .and_then(|d| self.expand(d))
             .filter(|d| d != "-" && !d.starts_with('~'));
-        self.cwd = match (&dir, &self.cwd) {
-            (Some(d), Some(cwd)) => Some(cwd.join(d)),
-            _ => None,
-        };
-        self.rel = match (&dir, &self.rel) {
-            (Some(d), Some(rel)) => Some(fold(&rel.join(d))),
-            _ => None,
-        };
+        let locals = Rc::make_mut(&mut self.locals);
+        locals.cwd = dir.and_then(|d| {
+            let d = Path::new(&d);
+            if d.is_absolute() {
+                Some(d.to_path_buf())
+            } else {
+                locals.cwd.as_ref().map(|cwd| cwd.join(d))
+            }
+        });
     }
 
     /// `$NAME` and `${NAME}` in `w` from the literal assignments seen; a
@@ -367,46 +386,65 @@ impl Walk {
                     (&after[..end], &after[end..])
                 }
             };
-            out.push_str(self.vars.get(name)?);
+            out.push_str(self.locals.vars.get(name)?);
             rest = tail;
         }
         out.push_str(rest);
         Some(out)
     }
 
-    /// H1.3: only `cat` and `tee` copy stdin to a file. `cat > f <<EOF`
-    /// and `tee f <<EOF` remember the body under `f`; a bare `> f <<EOF`
-    /// writes nothing and is not remembered. `cat` copies stdin when it
-    /// has no file operand or one is `-`, and its stdout goes to the last
-    /// `>` only (bash opens every one, but the others stay empty).
+    /// H1.3: only cat and tee copy a heredoc to a file. Other truncating
+    /// redirections hide any previously recorded body for that path.
     fn register_writes(&mut self, c: &Cmd, stripped: &[String]) {
-        let Some(body) = c.stdin.as_deref() else {
-            return;
-        };
-        let args: Vec<&String> = stripped[1..]
-            .iter()
-            .filter(|a| !a.starts_with('-') || *a == "-")
-            .collect();
-        let targets: Vec<String> = match base(&stripped[0]) {
-            "cat" if args.is_empty() || args.iter().any(|a| *a == "-") => {
-                c.writes.last().cloned().into_iter().collect()
+        let program = stripped.first().map(|w| base(w));
+        let args = stripped.get(1..).unwrap_or_default();
+        let operands = || args.iter().filter(|a| !a.starts_with('-') || *a == "-");
+        let stdout = match program {
+            Some("cat") if operands().next().is_none() || operands().any(|a| a == "-") => {
+                c.stdin.as_deref()
             }
-            "tee" => args.into_iter().filter(|a| *a != "-").cloned().collect(),
-            _ => return,
+            Some("tee") => c.stdin.as_deref(),
+            _ => None,
         };
-        for t in targets {
-            if let Some(key) = self.expand(&t).and_then(|p| self.key(&p)) {
-                self.written.retain(|(p, _)| *p != key);
-                self.written.push((key, body.to_string()));
+        for (i, redir) in c.writes.iter().enumerate() {
+            let body = (i + 1 == c.writes.len()).then_some(stdout).flatten();
+            self.record_write(&redir.target, redir.append, body);
+        }
+        if program == Some("tee") {
+            let append = args.iter().take_while(|a| *a != "--").any(|a| {
+                a == "--append" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+            });
+            for target in operands().filter(|a| *a != "-") {
+                self.record_write(target, append, stdout);
             }
         }
     }
 
-    /// Where `path` is, as a key for [`Self::written`]: folded and
-    /// relative to the directory the text started in.
-    fn key(&self, path: &str) -> Option<String> {
-        let full = fold(&self.rel.as_ref()?.join(path));
-        Some(full.to_string_lossy().into_owned())
+    fn record_write(&mut self, target: &str, append: bool, body: Option<&str>) {
+        let Some(key) = self.expand(target).and_then(|p| self.key(&p)) else {
+            return;
+        };
+        if append {
+            if let Some(body) = body {
+                self.written
+                    .entry(key)
+                    .or_default()
+                    .get_or_insert_with(String::new)
+                    .push_str(body);
+            }
+        } else {
+            self.written.insert(key, body.map(str::to_owned));
+        }
+    }
+
+    /// Both absolute and relative spellings use the effective directory.
+    fn key(&self, path: &str) -> Option<PathBuf> {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            Some(fold(path))
+        } else {
+            Some(fold(&self.locals.cwd.as_ref()?.join(path)))
+        }
     }
 
     fn heads(&mut self, words: &[String], stdin: Option<&str>, depth: u8) {
@@ -475,13 +513,8 @@ impl Walk {
             if a.n || a.c {
                 return;
             }
-            let opts = &words[1..words.len() - a.rest.len()];
-            // `-s`, alone or in a cluster (`-xs`), and `-` read stdin.
-            let reads_stdin = opts.iter().any(|w| {
-                w == "-" || (w.starts_with('-') && !w.starts_with("--") && w.contains('s'))
-            });
             match a.rest.first() {
-                Some(file) if !reads_stdin => self.run_file(file, depth),
+                Some(file) if !a.stdin => self.run_file(file, depth),
                 // H1.2: no script, so stdin is the shell's code.
                 _ => {
                     if let Some(text) = stdin {
@@ -530,9 +563,9 @@ impl Walk {
     /// the file.
     fn source_of(&mut self, path: &str) -> Option<(String, bool)> {
         if let Some(key) = self.key(path)
-            && let Some((_, b)) = self.written.iter().rev().find(|(p, _)| *p == key)
+            && let Some(body) = self.written.get(&key)
         {
-            return Some((b.clone(), true));
+            return body.clone().map(|b| (b, true));
         }
         self.read_script(path).map(|b| (b, false))
     }
@@ -540,19 +573,34 @@ impl Walk {
     /// H3.1: input-mode resolution first, then the body it names.
     fn script_lang(&mut self, lang: Lang, args: &[String], stdin: Option<&str>) {
         let mut i = 0;
-        let mode = loop {
+        let mode = 'options: loop {
             let Some(a) = args.get(i).map(String::as_str) else {
                 break Mode::Stdin;
             };
             match (lang, a) {
                 (_, "-") => break Mode::Stdin,
-                // `--` ends the options: the next word is the file.
-                (_, "--") => break args.get(i + 1).map_or(Mode::Stdin, |f| Mode::File(f)),
-                (Lang::Python, "-c") => break Mode::Code(args.get(i + 1)),
-                (Lang::Python, "-m") => break Mode::None,
-                (Lang::Python, "-W" | "-X") => i += 2,
-                (Lang::Python, _) if a.starts_with("-c") => {
-                    break Mode::Glued(a[2..].to_string());
+                (_, "--") => {
+                    break match args.get(i + 1).map(String::as_str) {
+                        None | Some("-") => Mode::Stdin,
+                        Some(file) => Mode::File(file),
+                    };
+                }
+                (Lang::Python, _) if a.starts_with('-') && !a.starts_with("--") => {
+                    let mut rest = &a[1..];
+                    while let Some(flag) = rest.chars().next() {
+                        rest = &rest[flag.len_utf8()..];
+                        match flag {
+                            'c' if rest.is_empty() => break 'options Mode::Code(args.get(i + 1)),
+                            'c' => break 'options Mode::Glued(rest.to_string()),
+                            'm' => break 'options Mode::None,
+                            'W' | 'X' => {
+                                i += usize::from(rest.is_empty());
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
                 }
                 (Lang::Node, "-e" | "-p" | "--eval" | "--print" | "-pe") => {
                     break Mode::Code(args.get(i + 1));
@@ -603,15 +651,22 @@ impl Walk {
 
     /// H2.3: read a local script safely, within the evaluation's budget.
     fn read_script(&mut self, path: &str) -> Option<String> {
-        let cwd = self.cwd.as_ref()?;
+        if !self.read_files {
+            return None;
+        }
+        let input = Path::new(path);
+        let path = if input.is_absolute() {
+            input.to_path_buf()
+        } else {
+            self.locals.cwd.as_ref()?.join(input)
+        };
         if self.files >= MAX_FILES || self.bytes >= MAX_BYTES {
             return None;
         }
         // The final component is not followed (below); the directory above
         // it is resolved by the file system, so `ln/..` is the parent of
         // what `ln` points to, not of where it sits.
-        let full = cwd.join(path);
-        let real = full.parent()?.canonicalize().ok()?.join(full.file_name()?);
+        let real = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
         if blocked(&real) {
             return None;
         }
@@ -948,7 +1003,7 @@ fn script_program(words: &[String]) -> Option<(Option<&String>, &[String])> {
     let opts = shell::shell_args(prog, rest);
     // `bash -n <file>` only parses it: nothing runs. The museum check had
     // 4 `bash -n … contrib/gate` rows that R1.1 claimed for gate.
-    if opts.n {
+    if opts.n || opts.c || opts.stdin {
         return None;
     }
     let (file, args) = opts.rest.split_first()?;

@@ -15,9 +15,9 @@ pub const TEMPLATE: &str = r#"# muzzle config (spec: github.com/mu-crew/muzzle).
 # `|`, inside `bash -c '...'`, past `env`, `timeout`, `nice`, `A=1`, and
 # through `npx`, `uv run`, `mise exec --`, `flock`, `distrobox enter`,
 # `toolbox run` and `podman|docker exec`. Option words such as `--locked`
-# or `+nightly` are skipped; a word ending in `*` matches by prefix. A
-# quoted argument, a heredoc or a comment is never a command:
-# `grep 'cargo test'` matches nothing. `contrib/gate` also matches
+# or `+nightly` are skipped. A word ending in `*` matches by prefix.
+# `grep 'cargo test'` matches nothing. Commands can match inside heredocs
+# that a shell or interpreter runs. `contrib/gate` also matches
 # `./contrib/gate` and `/abs/repo/contrib/gate`.
 #
 # The escape hatch is `match = '<regex>'` instead of `command`: `regex`
@@ -49,7 +49,7 @@ slots = 2
 # the repo of its cwd (the main checkout, so every worktree of a repo gets
 # the same rules), else the cwd. Tables apply from the outermost to the
 # nearest. An entry naming a rule in effect changes only the fields it sets;
-# a new name is a new rule (it needs `command`), tried before inherited ones.
+# a new name needs `command` or `match` and is tried before inherited rules.
 #
 # [path."~/hacking/crew"]
 # [[path."~/hacking/crew".rule]]

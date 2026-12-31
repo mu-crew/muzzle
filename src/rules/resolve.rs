@@ -167,28 +167,27 @@ fn create(e: &Entry, table: Option<&Table>) -> Option<Resolved> {
     })
 }
 
-/// H3.3: a built-in rule with the fields a matcherless entry of its name
-/// sets (`slots`, `class`, `enabled`), or `None` when `e` names no
-/// built-in or the built-in is off.
-fn tune_builtin(config: &Config, e: &Entry) -> Option<Resolved> {
-    let rule = builtin(config, &e.name)?;
-    let from = origin(&e.file, None);
-    let mut r = Resolved {
+/// H3.3: the fallback rule with any matcherless overrides.
+fn resolve_builtin(config: &Config, name: &str, entry: Option<&Entry>) -> Option<Resolved> {
+    let mut rule = builtin(config, name)?;
+    let default = origin(&config.path, None);
+    let mut slots_from = default.clone();
+    let mut enabled = true;
+    if let Some(e) = entry {
+        if let Some(slots) = e.slots {
+            rule.slots = slots;
+            slots_from = origin(e.slots_from.as_deref().unwrap_or(&e.file), None);
+        }
+        rule.class = e.class;
+        enabled = e.enabled.unwrap_or(true);
+    }
+    Some(Resolved {
         rule,
-        enabled: true,
+        enabled,
         source: Source::Global,
-        match_from: origin(&config.path, None),
-        slots_from: origin(&config.path, None),
-    };
-    if let Some(s) = e.slots {
-        r.rule.slots = s;
-        r.slots_from = from;
-    }
-    if e.class.is_some() {
-        r.rule.class = e.class;
-    }
-    r.enabled = e.enabled.unwrap_or(true);
-    Some(r)
+        match_from: default,
+        slots_from,
+    })
 }
 
 /// P3: merge a table entry into an inherited rule, field by field.
@@ -220,30 +219,15 @@ impl Config {
     /// The rules in effect at `target`, already a P2 target (a repo path
     /// from runs.jsonl); `None` applies the global list alone (B6).
     pub fn resolve_target(&self, target: Option<&Path>) -> Effective {
-        let mut rules: Vec<Resolved> = self
-            .global
-            .iter()
-            .filter_map(|e| create(e, None).or_else(|| tune_builtin(self, e)))
-            .collect();
+        let mut rules: Vec<Resolved> = self.global.iter().filter_map(|e| create(e, None)).collect();
         // H3.3, H4.1: built-ins go last, so every configured rule wins, and
         // before the tables, so a table can reweight them like any rule.
         for name in [SCRIPT_HEAVY, UNMATCHED_HEAVY] {
             if rules.iter().any(|r| r.rule.name == name) {
                 continue;
             }
-            if let Some(rule) = builtin(self, name) {
-                let from = Origin {
-                    file: self.path.clone(),
-                    path: None,
-                };
-                rules.push(Resolved {
-                    rule,
-                    enabled: true,
-                    source: Source::Global,
-                    match_from: from.clone(),
-                    slots_from: from,
-                });
-            }
+            let entry = self.global.iter().find(|e| e.name == name);
+            rules.extend(resolve_builtin(self, name, entry));
         }
         // `tables` is sorted by canonical key, so the ones that apply come
         // outermost first.
@@ -282,7 +266,7 @@ impl Config {
                     .flat_map(|t| t.entries.iter().map(move |e| (e, Some(t)))),
             )
             .filter(|(e, _)| e.name == name)
-            .find_map(|(e, t)| create(e, t).or_else(|| tune_builtin(self, e)))
+            .find_map(|(e, t)| create(e, t).or_else(|| resolve_builtin(self, &e.name, Some(e))))
             .map(|r| r.rule)
             .or_else(|| builtin(self, name))
     }
@@ -294,6 +278,27 @@ mod tests {
 
     fn parse(text: &str) -> Config {
         Config::parse(text, Path::new("/nonexistent/config.toml")).unwrap()
+    }
+
+    #[test]
+    fn audit_builtins_keep_their_fallback_order_and_slots_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config.toml");
+        let included = dir.path().join("machine.toml");
+        std::fs::write(&root, "include = ['machine.toml']\n[[rule]]\nname='script-heavy'\nclass='normal'\n[[rule]]\nname='cargo-test'\ncommand='cargo test'\n[[path.'/repo'.rule]]\nname='unmatched-heavy'\nslots=3").unwrap();
+        std::fs::write(&included, "[[rule]]\nname='script-heavy'\nslots=7").unwrap();
+
+        let config = Config::load_from(&root).unwrap();
+        assert_eq!(config.rule_count(), 3);
+        let effective = config.resolve_target(None);
+        let tuned = effective
+            .matches("python3 -c 'import subprocess; subprocess.run([\"cargo\", \"test\"])'")
+            .unwrap();
+        assert_eq!(tuned.rule.name, "cargo-test");
+        let fallback = effective.matches("python3 -c 'import subprocess'").unwrap();
+        assert_eq!(fallback.rule.name, "script-heavy");
+        assert_eq!(fallback.rule.slots, 7);
+        assert_eq!(fallback.slots_from.file, included);
     }
 
     fn names(e: &Effective) -> Vec<&str> {
