@@ -4,6 +4,10 @@ name: Check
 # and manual runs. macOS code paths (libproc, rusage-only figures) and the
 # D16 execve test (bin/muzzle keeps the group leader) are only exercised here,
 # so a unit touching them needs a green run before review.
+#
+# Linux runs the gate in the Nix devshell and builds the package. macOS runs
+# the same checks on native toolchains: installing Nix there took about 39 s
+# before the gate started (run 52956453235).
 on:
   push:
     branches: [main]
@@ -26,11 +30,53 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
+        if: runner.os == 'Linux'
       - uses: DeterminateSystems/magic-nix-cache-action@main
+        if: runner.os == 'Linux'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        if: runner.os == 'macOS'
+        with:
+          toolchain: 1.99.1 # keep equal to rustc in the Nix devshell
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v6
+        if: runner.os == 'macOS'
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.14'
       - uses: Swatinem/rust-cache@v2
         with:
-          key: stable-${{ hashFiles('flake.lock') }}
-      - name: Rust gate and trace check
+          key: ${{ runner.os == 'macOS' && 'macos-native' || format('stable-{0}', hashFiles('flake.lock')) }}
+      - name: Tool versions (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustc -Vv
+          cargo -V
+          node --version
+          npm --version
+          python3 --version
+          # The integration tests spawn these.
+          bash --version
+          make --version
+          git --version
+          perl --version
+      - name: Format (macOS)
+        if: runner.os == 'macOS'
+        run: cargo fmt --check
+      - name: Clippy (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --locked
+      - name: Trace check (macOS)
+        if: runner.os == 'macOS'
+        run: bench/check-trace
+      - name: Rust gate and trace check (Linux)
+        if: runner.os == 'Linux'
         run: |
           nix develop -c bash -euc '
             cargo fmt --check
@@ -38,7 +84,17 @@ jobs:
             cargo test --locked
             bench/check-trace
           '
-      - name: Package and pi extension tests
+      - name: Package and pi extension tests (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          node scripts/npm-version.js --check "v$version"
+          cargo build --locked
+          npm test --prefix npm/muzzle
+          python3 scripts/test-regressions.py
+          npm pack --dry-run ./npm/muzzle
+      - name: Package and pi extension tests (Linux)
+        if: runner.os == 'Linux'
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           nix develop -c bash -euc "

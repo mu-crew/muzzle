@@ -355,8 +355,13 @@ fn kill_refuses_scope_only_when_it_cannot_stop_it() {
     h.scope = Some("muzzle-nonexistent-test.scope".into());
     env.seed(vec![h]);
     let o = env.drop(&["--kill", "1"]);
-    // No systemd user manager here, or no such unit: either way not stopped.
-    assert_ne!(code(&o), 0, "{o:?}");
+    // Nothing ties the scope to this boot's claim, so no stop is tried.
+    assert_eq!(code(&o), 125, "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("scope muzzle-nonexistent-test.scope can't be tied to this claim"),
+        "{err}"
+    );
     assert_eq!(env.tickets(), [1]);
     assert!(common::runs(&env.path("state")).is_empty());
     // Without --kill the claim alone may go.
@@ -532,7 +537,16 @@ fn kill_ends_an_orphaned_job() {
                 _ => &BACKGROUNDS,
             };
             let h = orphaned(&env, how, leader, &[], job);
-            assert_kills(&env, &h, &format!("{how:?}, leader {leader}"));
+            let what = format!("{how:?}, leader {leader}");
+            // The keeper records the survivors muzzle listed before it reaped
+            // the top command, not that command or what it finds itself.
+            if matches!(how, Orphan::Kept) {
+                let pgid = h.pgid.unwrap() as i32;
+                assert_eq!(h.boot, proc::boot_id(), "{what}");
+                assert_eq!(h.job_procs, proc::group_ids(pgid).unwrap(), "{what}");
+                assert_eq!(h.job_procs.len(), 1, "{what}");
+            }
+            assert_kills(&env, &h, &what);
         }
     }
 }
@@ -657,21 +671,6 @@ fn kill_refuses_evidence_from_another_boot() {
     assert_eq!(code(&o), 0, "{o:?}");
     let _ = child.wait();
     assert!(proc::group_members(pgid).unwrap().is_empty());
-}
-
-/// The keeper records the survivors muzzle listed before it reaped the top
-/// command, not the top command or what it finds itself.
-#[test]
-fn a_handoff_records_the_surviving_members() {
-    for leader in [true, false] {
-        let env = Env::new();
-        let h = orphaned(&env, Orphan::Kept, leader, &[], &BACKGROUNDS);
-        let pgid = h.pgid.unwrap() as i32;
-        assert_eq!(h.boot, proc::boot_id());
-        assert_eq!(h.job_procs, proc::group_ids(pgid).unwrap(), "{leader}");
-        assert_eq!(h.job_procs.len(), 1, "{leader}");
-        assert_kills(&env, &h, &format!("leader {leader}"));
-    }
 }
 
 /// A worker that forks in its SIGTERM handler and exits leaves a process the

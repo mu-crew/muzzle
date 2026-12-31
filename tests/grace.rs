@@ -174,9 +174,12 @@ fn run_timeout_before_promotion_reports_the_kill() {
     assert!(common::runs(&env.state).is_empty());
 }
 
+/// Also #3, D17a: a promotion doesn't write this run's `slots =` over the
+/// stored budget, which a newer run may have set.
 #[test]
 fn a_cpu_burner_promotes_holds_slots_and_is_logged() {
     let env = Env::new();
+    std::fs::write(env.config.join("muzzle/config.toml"), "slots = 8\n").unwrap();
     let child = env
         .grace(
             &["--grace", "0.5", "--grace-cpu", "0.1"],
@@ -197,9 +200,12 @@ fn a_cpu_burner_promotes_holds_slots_and_is_logged() {
     assert_eq!(h.waited_s, 0.0);
     assert!(h.admit_held.is_some());
     assert!(h.pgid.is_some());
+    assert_eq!(s.budget.unwrap().budget, 4, "while promoted");
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
-    assert!(env.state().holders.is_empty(), "slots not released");
+    let s = env.state();
+    assert!(s.holders.is_empty(), "slots not released");
+    assert_eq!(s.budget.unwrap().budget, 4, "after exit");
     let runs = common::runs(&env.state);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["rule"], "unmatched-heavy");
@@ -210,25 +216,6 @@ fn a_cpu_burner_promotes_holds_slots_and_is_logged() {
     assert_eq!(r["rule"], "unmatched-heavy");
     assert!(r["killed"].is_null());
     assert!(r["waited_s"].as_f64().unwrap() == 0.0);
-}
-
-/// #3, D17a: a promotion doesn't write this run's `slots =` over the stored
-/// budget, which a newer run may have set.
-#[test]
-fn a_promotion_keeps_the_stored_budget_over_config_slots() {
-    let env = Env::new();
-    std::fs::write(env.config.join("muzzle/config.toml"), "slots = 8\n").unwrap();
-    let out = env
-        .grace(
-            &["--grace", "0.5", "--grace-cpu", "0.1"],
-            "r.json",
-            &burn(3),
-        )
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(env.report("r.json")["promoted"], true);
-    assert_eq!(env.state().budget.unwrap().budget, 4);
 }
 
 #[test]

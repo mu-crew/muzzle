@@ -73,11 +73,6 @@ fi
         self.assertNotIn("differ 0", result.stdout)
         self.assertEqual(list(self.root.glob("rules-diff-*")), [])
 
-    def test_temporary_config_copies_are_cleaned_up(self):
-        result = self.compare("cargo test")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(list(self.root.glob("rules-diff-*")), [])
-
     def test_ssh_and_quoting_do_not_hide_dropped_local_matches(self):
         result = self.compare(
             "ssh buildhost true; cargo test", "ssh buildhost 'cargo test'",
@@ -85,6 +80,7 @@ fi
             "'cargo' test", "cargo 'test'", "echo 'cargo test'",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(self.root.glob("rules-diff-*")), [])
         classes = {fields[-1]: fields[1] for line in result.stdout.splitlines()
                    if line.startswith("complete\t") for fields in [line.split("\t")]}
         self.assertEqual(classes, {

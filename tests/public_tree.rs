@@ -41,13 +41,11 @@ fn scan_text(text: &str, terms: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn scan_text_flags_a_listed_term_case_insensitively() {
+fn tracked_text_files_carry_no_listed_term() {
+    // The scanner itself, checked also where there is no list or no git.
     assert_eq!(scan_text("uses ACME hosts", &["acme".to_string()]).len(), 1);
     assert!(scan_text("uses ACME hosts", &[]).is_empty());
-}
 
-#[test]
-fn tracked_text_files_carry_no_listed_term() {
     let terms = local_terms();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let Ok(out) = Command::new("git")

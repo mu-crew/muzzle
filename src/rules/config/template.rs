@@ -135,14 +135,30 @@ mod tests {
     #[test]
     fn unwritable_template_still_gives_defaults() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root writes to a read-only directory");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let ro = dir.path().join("ro");
         std::fs::create_dir(&ro).unwrap();
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-        // Read-only parent (unless running as root): the write fails, the
-        // load doesn't.
-        let c = Config::load_from(&ro.join("config.toml")).unwrap();
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(c.global.len(), 3);
+        let mode = |m| std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(m)).unwrap();
+        let path = ro.join("config.toml");
+        mode(0o555);
+        let written = write_template(&path);
+        let loaded = Config::load_from(&path);
+        // Before any unwrap, so the temp directory can always be removed.
+        mode(0o755);
+        assert_eq!(
+            written.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            loaded.unwrap().hash(),
+            parse(TEMPLATE).unwrap().hash(),
+            "the load falls back to the defaults"
+        );
+        assert!(!path.exists());
     }
 }

@@ -182,12 +182,14 @@ fn bad_tables_and_includes_exit_2_naming_the_cause() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
-    for (text, include, needle) in [
+    let run = ["match", "--json", "--", "x"];
+    for (text, include, needle, args) in [
         // P1: no alias.
         (
             "[[project.\"/x\".rule]]\nname='a'\nmatch='a'\n",
             None,
             "project",
+            run,
         ),
         // B1: two spellings of one directory in one file.
         (
@@ -196,50 +198,49 @@ fn bad_tables_and_includes_exit_2_naming_the_cause() {
             ),
             None,
             "same directory",
+            run,
         ),
         // P5: one level of includes.
         (
             "include = ['m.toml']\n",
             Some("include = ['n.toml']\n"),
             "m.toml",
+            run,
         ),
         // B2: reweights nothing.
         (
             "[[path.\"/x\".rule]]\nname='ghost'\nslots=2\n",
             None,
             "ghost",
+            run,
         ),
         // 0.2.1 C1: one matcher per rule.
         (
             "[[rule]]\nname='both'\ncommand='cargo test'\nmatch='x'\n",
             None,
             "not both",
+            run,
         ),
-        ("[[rule]]\nname='neither'\nslots=2\n", None, "neither"),
+        ("[[rule]]\nname='neither'\nslots=2\n", None, "neither", run),
+        // A name that would read as an option.
+        (
+            "[[rule]]\nname='-x'\nmatch='dash'\n",
+            None,
+            "\"-x\"",
+            ["wrap", "--json", "--", "dash"],
+        ),
     ] {
         write_config(home.path(), text);
         if let Some(t) = include {
             std::fs::write(home.path().join("muzzle/m.toml"), t).unwrap();
         }
-        let out = muzzle(home.path(), &["match", "--json", "--", "x"], None);
+        let out = muzzle(home.path(), &args, None);
         assert_eq!(out.status.code(), Some(2), "{text}: {out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(needle),
             "{text}: {out:?}"
         );
     }
-}
-
-#[test]
-fn rule_name_starting_with_dash_exits_2_naming_it() {
-    let home = tempfile::tempdir().unwrap();
-    write_config(home.path(), "[[rule]]\nname='-x'\nmatch='dash'\n");
-    let out = muzzle(home.path(), &["wrap", "--json", "--", "dash"], None);
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("\"-x\""),
-        "{out:?}"
-    );
 }
 
 #[test]

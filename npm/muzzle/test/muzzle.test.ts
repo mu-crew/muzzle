@@ -164,6 +164,10 @@ test("a non-matching call is left alone", async () => {
   const input = { command: "ls -la", timeout: 30 };
   await emit("tool_call", call("c", input));
   assert.deepEqual(input, { command: "ls -la", timeout: 30 });
+  // Nor is another tool whose input would match.
+  const read = { command: "fake-gate" };
+  await emit("tool_call", { type: "tool_call", toolName: "read", toolCallId: "r", input: read });
+  assert.deepEqual(read, { command: "fake-gate" });
 });
 
 test("a remote bash (another extension holds REMOTE_BASH) is left alone, so it can wrap on its host", async () => {
@@ -194,26 +198,16 @@ test("MUZZLE_PI=0 turns the extension off; other values leave it on", async () =
   assert.ok((input.command as string).startsWith(`'${BIN}' run `), input.command);
 });
 
-test("other tools are left alone", async () => {
-  const { emit } = load();
-  const input = { command: "fake-gate" };
-  await emit("tool_call", { type: "tool_call", toolName: "read", toolCallId: "c", input });
-  assert.deepEqual(input, { command: "fake-gate" });
-});
-
 test("the timeout moves to --run-timeout and leaves the input (D24)", async () => {
   const { emit } = load();
   const input: Record<string, unknown> = { command: "fake-gate", timeout: 120 };
   await emit("tool_call", call("c", input));
   assert.ok(!("timeout" in input), JSON.stringify(input));
   assert.match(input.command as string, / --run-timeout 120 -- bash -c 'fake-gate'$/);
-});
-
-test("without a timeout there is no --run-timeout", async () => {
-  const { emit } = load();
-  const input: Record<string, unknown> = { command: "fake-gate" };
-  await emit("tool_call", call("c", input));
-  assert.doesNotMatch(input.command as string, /--run-timeout/);
+  // No timeout, no --run-timeout.
+  const plain: Record<string, unknown> = { command: "fake-gate" };
+  await emit("tool_call", call("d", plain));
+  assert.match(plain.command as string, / run --report '[^']+' --rule=gate --slots 1 -- bash -c 'fake-gate'$/);
 });
 
 test("the result gets the D26 line and a muzzle custom entry, and the report is deleted", async () => {
@@ -274,14 +268,8 @@ test("a result with no report (aborted before muzzle wrote it) is left alone", a
   const input: Record<string, unknown> = { command: "fake-gate" };
   await emit("tool_call", call("c", input));
   assert.equal(await emit("tool_result", result("c", input, "Command aborted")), undefined);
-  assert.equal(entries.length, 0);
-});
-
-test("a result for an unwrapped call is left alone", async () => {
-  const { emit, entries } = load();
-  const input = { command: "ls" };
-  await emit("tool_call", call("c", input));
-  assert.equal(await emit("tool_result", result("c", input, "x")), undefined);
+  // Nor is a result for a call this extension never wrapped.
+  assert.equal(await emit("tool_result", result("unknown", { command: "ls" }, "x")), undefined);
   assert.equal(entries.length, 0);
 });
 
@@ -304,11 +292,22 @@ test("muzzle missing: one footer warning, every call untouched", async () => {
 test("a failing wrap never blocks: the call runs as it is", async () => {
   // Bad config makes `muzzle wrap` exit 2.
   writeFileSync(join(home, "config/muzzle/config.toml"), "nonsense = [");
-  const { emit, status } = load();
+  const failing = load();
   const input = { command: "fake-gate", timeout: 5 };
-  await assert.doesNotReject(emit("tool_call", call("c", input)));
+  await assert.doesNotReject(failing.emit("tool_call", call("c", input)));
   assert.deepEqual(input, { command: "fake-gate", timeout: 5 });
-  assert.match(status.at(-1) ?? "", /muzzle wrap failed/);
+  assert.match(failing.status.at(-1) ?? "", /muzzle wrap failed/);
+  // The next copy needs the process-wide claim this one holds.
+  await failing.emit("session_shutdown", {});
+
+  // A wrap that succeeds but answers garbage.
+  const fake = join(home, "garbage-muzzle");
+  writeFileSync(fake, "#!/bin/sh\necho not-json\n");
+  chmodSync(fake, 0o755);
+  const garbled = load(() => fake);
+  const garbledInput = { command: "fake-gate" };
+  await assert.doesNotReject(garbled.emit("tool_call", call("c", garbledInput)));
+  assert.deepEqual(garbledInput, { command: "fake-gate" });
 });
 
 test("a good wrap after a failed one clears the footer warning", async () => {
@@ -326,16 +325,6 @@ test("a good wrap after a failed one clears the footer warning", async () => {
   const n = status.length;
   await emit("tool_call", call("c", { command: "fake-gate" }));
   assert.equal(status.length, n);
-});
-
-test("a wrap that answers garbage never blocks", async () => {
-  const fake = join(home, "garbage-muzzle");
-  writeFileSync(fake, "#!/bin/sh\necho not-json\n");
-  chmodSync(fake, 0o755);
-  const { emit } = load(() => fake);
-  const input = { command: "fake-gate" };
-  await assert.doesNotReject(emit("tool_call", call("c", input)));
-  assert.deepEqual(input, { command: "fake-gate" });
 });
 
 test("findMuzzle: the package's own platform binary first, then PATH", () => {
@@ -623,13 +612,18 @@ function fakeWrap(argsLog: string, reply: string): string {
 async function graceRun(report: Record<string, unknown>, reply = `{"command":"muzzle run --slots 1 -- bash -c x","grace":true}`) {
   const log = join(home, "args.log");
   const { emit, entries } = load(() => fakeWrap(log, reply));
-  const input: Record<string, unknown> = { command: "x", timeout: 30 };
-  await emit("tool_call", call("g", input));
-  const cmd = input.command as string;
-  const path = /--report '([^']+)'/.exec(cmd)?.[1];
-  if (path) writeFileSync(path, JSON.stringify({ waited_s: 0, ran_s: 1, slots: 1, class: null, rule: null, exit: 0, enforced: true, ...report }));
-  const r = await emit("tool_result", result("g", input, "out"));
-  return { cmd, input, r, entries, args: readFileSync(log, "utf8") };
+  try {
+    const input: Record<string, unknown> = { command: "x", timeout: 30 };
+    await emit("tool_call", call("g", input));
+    const cmd = input.command as string;
+    const path = /--report '([^']+)'/.exec(cmd)?.[1];
+    if (path) writeFileSync(path, JSON.stringify({ waited_s: 0, ran_s: 1, slots: 1, class: null, rule: null, exit: 0, enforced: true, ...report }));
+    const r = await emit("tool_result", result("g", input, "out"));
+    return { cmd, input, r, entries, args: readFileSync(log, "utf8") };
+  } finally {
+    // Releases the process-wide claim, so a test can run several.
+    await emit("session_shutdown", {});
+  }
 }
 
 test("wrap is asked for --with-grace", async () => {
@@ -643,24 +637,21 @@ test("a grace: true reply is wrapped, with --report and the timeout moved", asyn
   assert.equal(input.timeout, undefined);
 });
 
-test("an unpromoted, unkilled exit leaves no footer", async () => {
-  const { r } = await graceRun({ promoted: false });
-  assert.equal(r, undefined);
-});
-
-test("a promoted run keeps the footer", async () => {
-  const { r } = await graceRun({ promoted: true });
-  assert.match(r.content.at(-1).text, /^out\n\nmuzzle: waited/);
-});
-
-test("killed before promotion keeps the footer", async () => {
-  const { r } = await graceRun({ promoted: false, killed: "run-timeout" });
-  assert.match(r.content.at(-1).text, /muzzle: waited/);
-});
-
-test("a report without promoted keeps the footer", async () => {
-  const { r } = await graceRun({});
-  assert.match(r.content.at(-1).text, /muzzle: waited/);
+test("only an unpromoted, unkilled exit leaves no footer", async () => {
+  const cases: [Record<string, unknown>, RegExp | undefined][] = [
+    [{ promoted: false }, undefined],
+    [{ promoted: true }, /^out\n\nmuzzle: waited/],
+    [{ promoted: false, killed: "run-timeout" }, /muzzle: waited/],
+    // An older muzzle's report has no `promoted`.
+    [{}, /muzzle: waited/],
+  ];
+  for (const [report, footer] of cases) {
+    const what = JSON.stringify(report);
+    const { cmd, r } = await graceRun(report);
+    assert.match(cmd, / run --report /, what);
+    if (footer) assert.match(r.content.at(-1).text, footer, what);
+    else assert.equal(r, undefined, what);
+  }
 });
 
 test("queue status helpers: format, parse, fast-path, state path", () => {
@@ -902,7 +893,8 @@ test("real muzzle binary: broken config (exit 2) shows config error banner; miss
   rmSync(join(home, "config/muzzle/config.toml"), { force: true });
   const missing = load(() => BIN, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10 });
   await missing.emit("session_start", {});
-  await new Promise((r) => setTimeout(r, 150));
+  // The doctor's own warning about the absent config: the advice has run.
+  await until("doctor warning shown", () => missing.widgets.some((w) => w?.[0]?.includes("doctor warning")));
   assert.ok(!missing.widgets.some((w) => w?.[0]?.includes("no rules configured")), JSON.stringify(missing.widgets));
   await missing.emit("session_shutdown", {});
 });

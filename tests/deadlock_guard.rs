@@ -116,6 +116,19 @@ fn gone(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) != 0 }
 }
 
+/// A queued run, killed with its group and reaped however the test ends.
+struct Waiter(Child);
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        // Reaped already: the pid may be another's by now.
+        if let Ok(None) = self.0.try_wait() {
+            kill(-(self.0.id() as i32), libc::SIGKILL);
+            let _ = self.0.wait();
+        }
+    }
+}
+
 struct Out {
     code: Option<i32>,
     stderr: String,
@@ -159,54 +172,41 @@ fn keeper_idle_release_frees_slots_without_killing_the_job() {
     kill(-pgid, libc::SIGKILL);
 }
 
+/// muzzle-src-report-run-002: `report` takes a rule's current setting from
+/// its newest line, so a refused `--slots 999` must not be logged raw (D8).
 #[test]
 fn same_pane_blocked_by_own_orphan_exits_76_at_once() {
     let env = Env::new("orphan_idle_s = 0\norphan_ttl = 0\n");
     let pgid = env.orphan(Some("%9"), Some("rev-2"));
-    let report = env._dir.path().join("report.json");
-    let mut c = env.run(Some("%9"), &["--slots", "1", "--report"]);
-    c.arg(&report).args(["--", "true"]);
-    let out = finish(c);
-    assert_eq!(out.code, Some(76), "{}", out.stderr);
-    assert!(out.took < Duration::from_secs(3), "{:?}", out.took);
-    assert!(
-        out.stderr.contains("warning: same pane (%9"),
-        "{}",
-        out.stderr
-    );
-    assert!(
-        out.stderr
-            .contains("refusing to queue behind own orphaned claim")
-    );
-    assert!(out.stderr.contains("muzzle drop"));
-    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-    assert_eq!(rep["exit"], 76);
-    let runs = common::runs(&env.state);
-    let last = runs.last().unwrap();
-    assert_eq!(last["killed"], "self-overlap", "{runs:?}");
-    assert_eq!(last["waited_s"], 0.0);
-    assert_eq!(last["ran_s"], 0.0);
-    assert!(env.state().waiters.is_empty(), "the refused ticket is gone");
-    reap(&env, pgid);
-}
-
-/// muzzle-src-report-run-002: `report` takes a rule's current setting from
-/// its newest line, so a refused `--slots 999` must not be logged raw (D8).
-#[test]
-fn a_refused_run_records_its_slots_capped_to_the_budget() {
-    let env = Env::new("orphan_idle_s = 0\norphan_ttl = 0\n");
-    let pgid = env.orphan(Some("%9"), None);
-    let report = env._dir.path().join("report.json");
-    let mut c = env.run(Some("%9"), &["--slots", "999", "--report"]);
-    c.arg(&report).args(["--", "true"]);
-    let out = finish(c);
-    assert_eq!(out.code, Some(76), "{}", out.stderr);
-    let runs = common::runs(&env.state);
-    let last = runs.last().unwrap();
-    assert_eq!(last["killed"], "self-overlap", "{runs:?}");
-    assert_eq!((&last["slots"], &last["budget"]), (&4.into(), &4.into()));
-    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
-    assert_eq!(rep["slots"], 4);
+    for (slots, logged) in [("1", 1), ("999", BUDGET)] {
+        let report = env._dir.path().join(format!("report-{slots}.json"));
+        let mut c = env.run(Some("%9"), &["--slots", slots, "--report"]);
+        c.arg(&report).args(["--", "true"]);
+        let out = finish(c);
+        assert_eq!(out.code, Some(76), "{slots}: {}", out.stderr);
+        assert!(out.took < Duration::from_secs(3), "{:?}", out.took);
+        assert!(
+            out.stderr.contains("warning: same pane (%9"),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr
+                .contains("refusing to queue behind own orphaned claim")
+        );
+        assert!(out.stderr.contains("muzzle drop"));
+        let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(rep["exit"], 76);
+        assert_eq!(rep["slots"], logged);
+        let runs = common::runs(&env.state);
+        let last = runs.last().unwrap();
+        assert_eq!(last["killed"], "self-overlap", "{runs:?}");
+        assert_eq!(last["slots"], logged, "{runs:?}");
+        assert_eq!(last["budget"], BUDGET, "{runs:?}");
+        assert_eq!(last["waited_s"], 0.0);
+        assert_eq!(last["ran_s"], 0.0);
+        assert!(env.state().waiters.is_empty(), "the refused ticket is gone");
+    }
     reap(&env, pgid);
 }
 
@@ -297,24 +297,35 @@ fn queue_timeout_precedence() {
     c.env("MUZZLE_QUEUE_TIMEOUT", "30");
     assert!(quick(finish(c)).took < Duration::from_millis(900));
 
-    // Each of these waits past the configured 1 s.
-    let waits = |mut c: Command| {
-        let mut child = c.spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(2500));
-        let waiting = child.try_wait().unwrap().is_none();
-        kill(-(child.id() as i32), libc::SIGKILL);
-        child.wait().unwrap();
-        waiting
+    // Each of these waits past the configured 1 s, behind the same hog.
+    let spawn = |flag: &[&str], var: Option<&str>| {
+        let mut c = env.run(None, &[&["--slots", "1"], flag, &["--", "true"]].concat());
+        if let Some(v) = var {
+            c.env("MUZZLE_QUEUE_TIMEOUT", v);
+        }
+        Waiter(c.spawn().unwrap())
     };
-    assert!(waits(
-        env.run(None, &["--slots", "1", "--no-timeout", "--", "true"])
-    ));
-    let mut c = env.run(None, &["--slots", "1", "--", "true"]);
-    c.env("MUZZLE_QUEUE_TIMEOUT", "none");
-    assert!(waits(c));
-    let mut c = env.run(None, &["--slots", "1", "--", "true"]);
-    c.env("MUZZLE_QUEUE_TIMEOUT", "off");
-    assert!(waits(c));
+    let mut waiters = [
+        ("--no-timeout", spawn(&["--no-timeout"], None)),
+        ("env none", spawn(&[], Some("none"))),
+        ("env off", spawn(&[], Some("off"))),
+    ];
+    let queued = |w: &Waiter| env.state().waiters.iter().any(|t| t.pid == w.0.id());
+    // Timed from the last one in the queue: a run still starting up would
+    // pass for one that waits.
+    assert!(
+        eventually(Duration::from_secs(10), || waiters
+            .iter()
+            .all(|(_, w)| queued(w))),
+        "not all queued: {:?}",
+        env.state().waiters
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    for (what, w) in &mut waiters {
+        assert!(w.0.try_wait().unwrap().is_none(), "{what} gave up");
+        assert!(queued(w), "{what} left the queue");
+    }
+    drop(waiters);
     kill(-(hog.id() as i32), libc::SIGKILL);
     hog.wait().unwrap();
 }
