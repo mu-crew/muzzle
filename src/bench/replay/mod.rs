@@ -182,19 +182,39 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     );
     let t0 = Instant::now();
     let t0_ms = now_ms();
-    let mut handles = Vec::new();
-    for (i, (call, due)) in calls.iter().cloned().zip(due).enumerate() {
-        if let Some(wait) = due.checked_sub(t0.elapsed()) {
-            std::thread::sleep(wait);
+    // Every worker thread is scoped so even a mid-loop spawn failure/panic joins
+    // all already-started workers before `--out` is unlocked.
+    let outcomes = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (i, (call, due)) in calls.iter().cloned().zip(due).enumerate() {
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                std::thread::sleep(wait);
+            }
+            let plan = plan.clone();
+            handles.push(s.spawn(move || plan.run_call(i, &call, t0, t0_ms)));
         }
-        let plan = plan.clone();
-        handles.push(std::thread::spawn(move || {
-            plan.run_call(i, &call, t0, t0_ms)
-        }));
-    }
-    // Every thread has ended before an error returns and releases `--out`:
-    // their children write there.
-    let outcomes = join_all(handles);
+        let mut out = Vec::with_capacity(handles.len());
+        let mut err: Option<anyhow::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(v)) => out.push(v),
+                Ok(Err(e)) => {
+                    if err.is_none() {
+                        err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if err.is_none() {
+                        err = Some(anyhow::anyhow!("bench worker panicked"));
+                    }
+                }
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
+    });
     let makespan = t0.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
     let probed = join_all(vec![prober]);

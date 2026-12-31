@@ -195,19 +195,22 @@ fn attributed(
 /// Whether `m` runs in the scope `unit`; false on macOS.
 fn in_unit(m: ProcId, unit: Option<&str>) -> bool {
     unit.is_some_and(|unit| {
-        proc::cgroup_of(m.pid as proc::Pid).is_some_and(|dir| is_unit_dir(&dir, unit))
+        let uid = unsafe { libc::geteuid() };
+        proc::cgroup_of(m.pid as proc::Pid).is_some_and(|dir| is_unit_dir_for_uid(&dir, uid, unit))
     })
 }
 
-/// Whether the cgroup `dir` is that of the user manager's unit `unit`, or
-/// one the job made below it. The manager puts a scope right under its
-/// slices (`user@1000.service/app.slice/UNIT`), so the name further down is
-/// only a directory some other unit made.
-fn is_unit_dir(dir: &Path, unit: &str) -> bool {
-    dir.iter()
+/// Whether the cgroup `dir` is that of the current user manager's unit `unit`,
+/// or one the job made below it. The manager puts a scope directly under
+/// `/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/<slices>/UNIT`,
+/// so any other hierarchy or UID is rejected.
+fn is_unit_dir_for_uid(dir: &Path, uid: u32, unit: &str) -> bool {
+    let expected = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service");
+    let Ok(rel) = dir.strip_prefix(&expected) else {
+        return false;
+    };
+    rel.iter()
         .map(|part| part.to_string_lossy())
-        .skip_while(|part| !(part.starts_with("user@") && part.ends_with(".service")))
-        .skip(1)
         .find(|part| !part.ends_with(".slice"))
         .is_some_and(|part| part == unit)
 }
@@ -746,7 +749,8 @@ mod tests {
     fn a_unit_is_matched_where_the_user_manager_puts_it() {
         let unit = "muzzle-7-1-7.scope";
         let manager = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service";
-        let is = |rest: &str| is_unit_dir(Path::new(&format!("{manager}/{rest}")), unit);
+        let is =
+            |rest: &str| is_unit_dir_for_uid(Path::new(&format!("{manager}/{rest}")), 1000, unit);
         assert!(is("app.slice/muzzle-7-1-7.scope"));
         assert!(is("muzzle-7-1-7.scope"));
         assert!(is("app.slice/app-x.slice/muzzle-7-1-7.scope"));
@@ -757,8 +761,22 @@ mod tests {
         assert!(!is("app.slice/muzzle-7-1-7.scope.d"));
         assert!(!is("app.slice/other.scope/muzzle-7-1-7.scope"));
         assert!(!is("app.slice"));
-        assert!(!is_unit_dir(
+        // Different UID or unrelated cgroup hierarchy must never match.
+        assert!(!is_unit_dir_for_uid(
+            Path::new(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/muzzle-7-1-7.scope"
+            ),
+            1001,
+            unit
+        ));
+        assert!(!is_unit_dir_for_uid(
+            Path::new("/sys/fs/cgroup/fake/user@1000.service/app.slice/muzzle-7-1-7.scope"),
+            1000,
+            unit
+        ));
+        assert!(!is_unit_dir_for_uid(
             Path::new("/sys/fs/cgroup/system.slice/muzzle-7-1-7.scope"),
+            1000,
             unit
         ));
     }
