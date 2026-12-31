@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde_json::Value;
 
@@ -27,17 +29,39 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The fixture with its last call at 40 s, not 100 s, for the tests that
+/// replay all of it: 3 s less idle time each at speed 20. That call still
+/// starts after the others' nominal end (34 s) and outside the first 10 s.
+fn compact_trace(dir: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(fixture("tiny-trace.jsonl")).unwrap();
+    let late = r#""t":100.0,"#;
+    assert_eq!(text.matches(late).count(), 1);
+    let trace = dir.join("compact-trace.jsonl");
+    std::fs::write(&trace, text.replace(late, r#""t":40.0,"#)).unwrap();
+    trace
+}
+
+/// Every bench run burns real CPU, and a few tests assert on what they get
+/// of it (bench_uncontended_test_flaky: in parallel, the other tests'
+/// burners stretched an "uncontended" call). Those run [`alone`]; the rest
+/// replay and probe side by side under [`shared`]. Taken once per test or
+/// invocation, never nested. A run refused before any work needs neither.
+static REPLAY: RwLock<()> = RwLock::new(());
+
+fn alone() -> RwLockWriteGuard<'static, ()> {
+    REPLAY.write().unwrap_or_else(|p| p.into_inner())
+}
+
+fn shared() -> RwLockReadGuard<'static, ()> {
+    REPLAY.read().unwrap_or_else(|p| p.into_inner())
+}
+
 fn muzzle(dir: &Path, args: &[&str]) -> Output {
     muzzle_env(dir, args, &[])
 }
 
-/// Every bench run burns real CPU, and the timing tests assert on wall time,
-/// so bench runs in this binary go one at a time (bench_uncontended_test_flaky:
-/// in parallel, the other tests' burners stretched an "uncontended" call).
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn muzzle_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    static N: AtomicU32 = AtomicU32::new(0);
     let config = dir.join("config");
     std::fs::create_dir_all(config.join("muzzle")).unwrap();
     std::fs::write(config.join("muzzle/config.toml"), CONFIG).unwrap();
@@ -48,7 +72,11 @@ fn muzzle_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env("XDG_STATE_HOME", dir.join("state"))
         .env(
             "MUZZLE_UNIT_PREFIX",
-            format!("muzzle-b{}", std::process::id()),
+            format!(
+                "muzzle-b{}x{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ),
         )
         // The gate may run this under muzzle: the bench must not nest.
         .env_remove("MUZZLE_HOLD")
@@ -128,7 +156,9 @@ fn assert_d35(r: &Value) {
 
 #[test]
 fn muzzle_mode_queues_matched_calls_and_logs_them() {
-    let (_dir, out, r) = bench("muzzle", &[]);
+    let _shared = shared();
+    let dir = tempfile::tempdir().unwrap();
+    let (_dir, out, r) = bench_trace(&compact_trace(dir.path()), "muzzle", "20", &[]);
     assert_d35(&r);
     assert_eq!(r["mode"], "muzzle");
     // light is skipped; unmatched-heavy runs, but outside muzzle.
@@ -162,6 +192,7 @@ fn muzzle_mode_queues_matched_calls_and_logs_them() {
 /// `held_slots_prefer_muzzles_own_times` pins the fix.
 #[test]
 fn muzzle_mode_held_slots_stay_within_budget_under_overload() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("overload.jsonl");
     let mut rows = vec![
@@ -169,7 +200,7 @@ fn muzzle_mode_held_slots_stay_within_budget_under_overload() {
     ];
     for i in 0..12 {
         rows.push(format!(
-            r#"{{"v":1,"kind":"call","t":0.0,"dur_s":1.0,"dur_src":"durationMs","bg":false,"rule":"gate","role":"worker","agent":"a{i}","project":"p1"}}"#
+            r#"{{"v":1,"kind":"call","t":0.0,"dur_s":0.25,"dur_src":"durationMs","bg":false,"rule":"gate","role":"worker","agent":"a{i}","project":"p1"}}"#
         ));
     }
     std::fs::write(&trace, rows.join("\n") + "\n").unwrap();
@@ -178,10 +209,15 @@ fn muzzle_mode_held_slots_stay_within_budget_under_overload() {
     assert_eq!(r["machine"]["budget"], 4);
     // A gate claims 3 of 4: any overlap would read 6.
     assert_eq!(r["max_slots_held"], 3, "{r:#}");
+    // The backlog is real, however short the gates.
+    assert_eq!(r["calls"]["replayed"], 12, "{r:#}");
+    let wait = r["matched_wait_s"]["p90"].as_f64().unwrap();
+    assert!(wait >= 0.25, "{r:#}");
 }
 
 #[test]
 fn none_mode_starts_everything_at_once_with_role_caps() {
+    let _alone = alone();
     let (_dir, out, r) = bench("none", &[]);
     assert_d35(&r);
     assert_eq!(r["mode"], "none");
@@ -222,6 +258,7 @@ fn one_call(dir: &Path, rule: &str, role: &str, dur_s: f64) -> PathBuf {
 /// of a few tries lands under the bound, which a buggy run never can.
 #[test]
 fn an_uncontended_call_takes_its_duration_in_both_modes() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let trace = one_call(dir.path(), "gate", "reviewer", 2.0);
     for mode in ["none", "muzzle"] {
@@ -244,9 +281,10 @@ fn an_uncontended_call_takes_its_duration_in_both_modes() {
 /// bench_unmatched_thread_test: an unmatched-heavy call burns one thread,
 /// not the bench's inherited CARGO_BUILD_JOBS (8 here would finish its
 /// 1 CPU-second in 0.125 s). The burner counts CPU time, so only a lower
-/// bound is needed.
+/// bound is needed. Alone, since contention would stretch the bug past it.
 #[test]
 fn unmatched_heavy_burns_one_thread_whatever_the_env() {
+    let _alone = alone();
     let dir = tempfile::tempdir().unwrap();
     let trace = one_call(dir.path(), "unmatched-heavy", "worker", 1.0);
     for mode in ["none", "muzzle"] {
@@ -259,27 +297,12 @@ fn unmatched_heavy_burns_one_thread_whatever_the_env() {
 
 #[test]
 fn busiest_window_replays_only_its_calls() {
+    let _shared = shared();
     let (_dir, _out, r) = bench("none", &["--window", "busiest:10s"]);
     assert_eq!(r["window_start_s"], 0.0);
     // The window [0, 10) holds the first five rows; the gate at 100 s is out.
     assert_eq!(r["calls"]["replayed"], 4);
     assert_eq!(r["calls"]["light_skipped"], 1);
-}
-
-#[test]
-fn bad_window_and_speed_exit_2() {
-    let dir = tempfile::tempdir().unwrap();
-    let trace = fixture("tiny-trace.jsonl");
-    let t = trace.to_str().unwrap();
-    for extra in [["--window", "3h"], ["--speed", "0"]] {
-        let mut args = vec!["bench", "run", t];
-        args.extend(extra);
-        assert_eq!(
-            muzzle(dir.path(), &args).status.code(),
-            Some(2),
-            "{extra:?}"
-        );
-    }
 }
 
 /// muzzle-src-core-003: `--out` may be any directory, and bench run removed
@@ -331,13 +354,17 @@ fn an_out_dir_with_foreign_entries_is_refused_untouched() {
     let out = dir.path().join("reused");
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(out.join("notes.md"), "mine").unwrap();
-    assert!(run(&out, &[]).status.success());
+    let replay = |out: &Path| {
+        let _shared = shared();
+        run(out, &[])
+    };
+    assert!(replay(&out).status.success());
     std::fs::write(out.join("runs.jsonl"), "stale").unwrap();
     // A bad tier 2 config fails before the earlier results go.
     let o = run(&out, &["--tier", "real", "--real", "/nonexistent.toml"]);
     assert!(!o.status.success());
     assert!(out.join("runs.jsonl").exists());
-    let o = run(&out, &[]);
+    let o = replay(&out);
     assert!(o.status.success(), "{o:?}");
     assert!(!out.join("runs.jsonl").exists());
     assert_eq!(
@@ -406,6 +433,7 @@ fn an_out_dir_in_use_is_refused_untouched() {
     let runs = std::fs::read_to_string(out.join("runs.jsonl")).unwrap();
     assert_eq!(runs, "the other's");
     drop(other);
+    let _shared = shared();
     assert!(muzzle(dir.path(), &args).status.success());
     assert!(out.join("result.json").exists());
 }
@@ -413,7 +441,7 @@ fn an_out_dir_in_use_is_refused_untouched() {
 /// muzzle-src-core-004: 1e30 is finite but no `Duration`; the conversion
 /// panicked after the first sample.
 #[test]
-fn times_out_of_duration_range_exit_2_before_any_work() {
+fn bad_times_windows_and_speeds_exit_2_before_any_work() {
     let dir = tempfile::tempdir().unwrap();
     for bad in ["1e30", "inf", "nan", "-1"] {
         let interval = format!("--interval={bad}");
@@ -424,17 +452,18 @@ fn times_out_of_duration_range_exit_2_before_any_work() {
     }
     let trace = fixture("tiny-trace.jsonl");
     let out = dir.path().join("out");
-    let args = ["bench", "run", trace.to_str().unwrap(), "--speed", "1e-30"];
-    let o = muzzle(
-        dir.path(),
-        &[&args[..], &["--out", out.to_str().unwrap()]].concat(),
-    );
-    assert_eq!(o.status.code(), Some(2), "{o:?}");
-    assert!(!out.exists());
+    for bad in [["--window", "3h"], ["--speed", "0"], ["--speed", "1e-30"]] {
+        let args = ["bench", "run", trace.to_str().unwrap()];
+        let to = ["--out", out.to_str().unwrap()];
+        let o = muzzle(dir.path(), &[&args[..], &bad, &to].concat());
+        assert_eq!(o.status.code(), Some(2), "{bad:?}: {o:?}");
+        assert!(!out.exists(), "{bad:?}");
+    }
 }
 
 #[test]
 fn probe_appends_one_line_per_sample() {
+    let _shared = shared();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("probe.jsonl");
     let f = file.to_str().unwrap();
@@ -515,7 +544,8 @@ fn real_tier_runs_rule_commands_in_per_agent_prebuilt_worktrees() {
         ),
     )
     .unwrap();
-    let trace = fixture("tiny-trace.jsonl");
+    let trace = compact_trace(d);
+    let _shared = shared();
     for mode in ["none", "muzzle"] {
         let out = d.join(format!("out-{mode}"));
         let args = [

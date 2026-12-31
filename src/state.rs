@@ -987,18 +987,14 @@ mod tests {
     }
 
     #[test]
-    fn newer_schema_is_refused() {
+    fn newer_schema_is_refused_whatever_its_shape_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
+        // One that would parse as v1, read without the lock.
         fs::write(store.state_path(), r#"{"v":2,"next_ticket":1}"#).unwrap();
         let err = store.read().unwrap_err().to_string();
         assert!(err.contains("schema v2"), "{err}");
-    }
-
-    #[test]
-    fn newer_schema_with_an_incompatible_shape_is_refused_and_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        // One that would not, on the write path.
         let newer = r#"{"v":2,"next_ticket":"t-9","holders":[{"ticket":"t-1"}]}"#;
         fs::write(store.state_path(), newer).unwrap();
         let err = store

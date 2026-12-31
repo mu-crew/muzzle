@@ -394,11 +394,19 @@ mod tests {
 
     #[test]
     fn cgroup_of_this_process_is_readable() {
-        // Containers without cgroup v2 have no `0::` line; skip there.
-        let Some(dir) = cgroup_of(std::process::id() as Pid) else {
-            return;
+        let text = match fs::read_to_string("/proc/self/cgroup") {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("skipped: /proc/self/cgroup: {e}");
+                return;
+            }
         };
-        assert!(dir.starts_with("/sys/fs/cgroup"));
+        // Containers without cgroup v2 have only v1 lines, no `0::` one.
+        let want = text
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .map(|p| PathBuf::from(format!("/sys/fs/cgroup/{}", p.trim_start_matches('/'))));
+        assert_eq!(cgroup_of(std::process::id() as Pid), want, "{text}");
     }
 
     /// A real scope, when this machine has a user manager: the figures are

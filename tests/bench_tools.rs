@@ -122,16 +122,11 @@ fn every_bad_fixture_fails_for_its_reason() {
         assert_eq!(out.status.code(), Some(1), "{name} passed");
         assert!(stderr(&out).contains(reason), "{name}: {}", stderr(&out));
         // The value under a duplicate key never reaches the log either.
-        assert!(!stderr(&out).contains("secret"), "{name}: {}", stderr(&out));
+        // Nor does a token, and no traceback stands in for a named error.
+        for part in ["secret", "ghp_", "Traceback"] {
+            assert!(!stderr(&out).contains(part), "{name}: {}", stderr(&out));
+        }
     }
-}
-
-#[test]
-fn a_traceback_never_replaces_a_named_error() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = fixture("bad-unhashable.jsonl");
-    let out = script(tmp.path(), "check-trace", &[path.to_str().unwrap()]);
-    assert!(!stderr(&out).contains("Traceback"), "{}", stderr(&out));
 }
 
 /// Runs a copy of check-trace with no arguments over `files` in its
@@ -218,14 +213,6 @@ fn default_mode_refuses_identifying_names_without_echoing_them() {
         assert!(err.contains("path(s) not named"), "{name}: {err}");
         assert_name_withheld(&err);
     }
-}
-
-#[test]
-fn errors_never_echo_the_offending_value() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = fixture("bad-token.jsonl");
-    let out = script(tmp.path(), "check-trace", &[path.to_str().unwrap()]);
-    assert!(!stderr(&out).contains("ghp_"), "{}", stderr(&out));
 }
 
 /// The trace_followup repro: an unknown key, in the header and in a call,

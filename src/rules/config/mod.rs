@@ -498,13 +498,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn guard_keys_reject_a_bad_queue_timeout() {
-        invalid("queue_timeout = -1\n", "queue_timeout");
-        invalid("queue_timeout = inf\n", "queue_timeout");
-        invalid("queue_timeout = nan\n", "queue_timeout");
-    }
-
-    #[test]
     fn script_and_grace_keys_default_and_parse() {
         let c = parse("").unwrap();
         assert_eq!(c.script_slots, 2);
@@ -520,7 +513,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn script_and_grace_keys_reject_bad_values() {
+    fn guard_script_and_grace_keys_reject_bad_values() {
+        // 0 is a legal queue_timeout (try once), unlike grace_s.
+        invalid("queue_timeout = -1\n", "queue_timeout");
+        invalid("queue_timeout = inf\n", "queue_timeout");
+        invalid("queue_timeout = nan\n", "queue_timeout");
         invalid("grace_s = 0\n", "grace_s");
         invalid("grace_s = -1\n", "grace_s");
         invalid("grace_s = inf\n", "grace_s");
@@ -531,20 +528,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn script_and_grace_keys_do_not_change_the_hash() {
-        let with =
-            "reserve = 2\nscript_slots = 5\ngrace_s = 3\ngrace_cpu_s = 2\ngrace_max_slots = 9\n";
-        assert_eq!(
-            parse("reserve = 2\n").unwrap().hash(),
-            parse(with).unwrap().hash()
-        );
-    }
-
-    #[test]
-    fn guard_keys_do_not_change_the_hash() {
-        let base = "reserve = 2\n";
-        let with = "reserve = 2\norphan_idle_s = 5\norphan_ttl = 6\nqueue_timeout = 7\nallow_concurrent = true\n";
-        assert_eq!(parse(base).unwrap().hash(), parse(with).unwrap().hash());
+    fn guard_script_and_grace_keys_do_not_change_the_hash() {
+        let base = parse("reserve = 2\n").unwrap().hash();
+        // Apart, so neither family can hide behind the other.
+        for with in [
+            "reserve = 2\nscript_slots = 5\ngrace_s = 3\ngrace_cpu_s = 2\ngrace_max_slots = 9\n",
+            "reserve = 2\norphan_idle_s = 5\norphan_ttl = 6\nqueue_timeout = 7\nallow_concurrent = true\n",
+        ] {
+            assert_eq!(parse(with).unwrap().hash(), base, "{with}");
+        }
     }
 
     #[test]
@@ -688,25 +680,6 @@ slots=2";
             ("sub/more.toml", more),
         ]);
         assert_eq!(c.hash(), c2.unwrap().hash());
-    }
-
-    #[test]
-    fn include_with_tilde_is_from_home() {
-        let Ok(tmp) = tempfile::tempdir_in(home()) else {
-            return; // read-only home: nothing to check
-        };
-        let name = tmp
-            .path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        std::fs::write(tmp.path().join("m.toml"), "reserve = 7").unwrap();
-        let (_d, c) = files(&[("config.toml", &format!("include = [\"~/{name}/m.toml\"]"))]);
-        let c = c.unwrap();
-        assert_eq!(c.reserve, 7);
-        assert_eq!(c.includes(), [(home().join(&name).join("m.toml"), true)]);
     }
 
     #[test]

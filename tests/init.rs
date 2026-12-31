@@ -270,6 +270,24 @@ fn doctor_reports_drift_and_init_refuses_what_it_cannot_read() {
     assert_eq!(v["hook_entries"][0]["state"], "ok", "{v}");
 }
 
+/// `~/` in an include is the home directory, not the config's: here they
+/// are apart, so a path taken from the config is not found.
+#[test]
+fn an_include_with_a_tilde_is_from_home() {
+    let home = Home::new();
+    home.write("home/m.toml", "reserve = 7\n");
+    home.write("config/muzzle/config.toml", "include = [\"~/m.toml\"]\n");
+    let r = json(&home.ok(&["doctor", "--json"]));
+    assert_eq!(r["reserve"], 7, "{r}");
+    let include = serde_json::json!({
+        "file": home.path("home/m.toml"),
+        "role": "include",
+        "found": true,
+    });
+    let files = r["config_files"].as_array().unwrap();
+    assert!(files.contains(&include), "{r}");
+}
+
 #[test]
 fn init_and_doctor_follow_claude_config_dir_and_codex_home() {
     let home = Home::new();

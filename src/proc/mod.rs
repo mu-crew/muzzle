@@ -558,14 +558,6 @@ mod tests {
     }
 
     #[test]
-    fn group_members_of_unused_group_is_empty() {
-        let mut child = spawn("exit 0");
-        let pid = pid_of(&child);
-        child.wait().unwrap();
-        assert!(group_members(pid).unwrap().is_empty());
-    }
-
-    #[test]
     fn ancestors_walks_up_through_this_process() {
         let me = std::process::id() as Pid;
         // sh → sleep: the sleep's chain is sh, then this test process.
@@ -641,10 +633,11 @@ mod tests {
     }
 
     #[test]
-    fn group_cpu_and_procs_of_an_empty_group_are_empty() {
+    fn members_cpu_and_procs_of_an_empty_group_are_empty() {
         let mut child = spawn("exit 0");
         let pid = pid_of(&child);
         child.wait().unwrap();
+        assert!(group_members(pid).unwrap().is_empty());
         assert_eq!(group_cpu(pid), Some(vec![]));
         assert!(group_procs(pid).is_empty());
         assert_eq!(group_cpu(0), Some(vec![]));

@@ -886,30 +886,26 @@ mod tests {
             Path::new("t.toml"),
         )
         .unwrap();
-        for c in [config(), linuxpc_config(), wide] {
-            for cmd in BYPASSES {
-                let r = claude(cmd, &c);
-                assert!(
-                    r["hookSpecificOutput"].get("permissionDecision").is_none(),
-                    "{cmd:?}: {r}"
-                );
+        // Independent configs, so they overlap: this is the slowest unit test.
+        std::thread::scope(|s| {
+            for (name, c) in [
+                ("template", config()),
+                ("linuxpc", linuxpc_config()),
+                ("wide", wide),
+            ] {
+                s.spawn(move || {
+                    let mut payload = fixture("claude-bash-no-timeout.json");
+                    for cmd in BYPASSES {
+                        payload["tool_input"]["command"] = json!(cmd);
+                        let r = reply(Harness::Claude, &payload, &c);
+                        assert!(
+                            r["hookSpecificOutput"].get("permissionDecision").is_none(),
+                            "{name}: {cmd:?}: {r}"
+                        );
+                    }
+                });
             }
-        }
-    }
-
-    #[test]
-    fn codex_is_always_allowed() {
-        let r = reply(
-            Harness::Codex,
-            &fixture("codex-bash-compound.json"),
-            &config(),
-        );
-        assert!(
-            updated(&r)["command"]
-                .as_str()
-                .unwrap()
-                .contains("--rule=js-test")
-        );
+        });
     }
 
     #[test]
@@ -1051,14 +1047,29 @@ mod tests {
         }
     }
 
+    /// Codex runs in the payload's `cwd`. Grok's tool `cwd` comes first, then
+    /// the session's, then the workspace root.
     #[test]
-    fn grok_path_rules_use_cwd_then_the_workspace_root() {
+    fn path_rules_use_the_payload_cwd_then_groks_workspace_root() {
         let dir = tempfile::tempdir().unwrap();
         let text = format!(
             "[[path.\"{}\".rule]]\nname='p'\nmatch='make'\nslots=3",
             dir.path().display()
         );
         let c = Config::parse(&text, Path::new("t.toml")).unwrap();
+
+        let mut payload = fixture("codex-bash-nomatch.json");
+        payload["tool_input"]["command"] = json!("make -j");
+        assert_eq!(reply(Harness::Codex, &payload, &c), json!({}));
+        payload["cwd"] = json!(dir.path());
+        let r = reply(Harness::Codex, &payload, &c);
+        assert!(
+            updated(&r)["command"]
+                .as_str()
+                .unwrap()
+                .contains("--rule=p --slots 3")
+        );
+
         let mut payload = fixture("grok-shell-nomatch.json");
         payload["tool_input"]["command"] = json!("make -j");
         assert_eq!(reply(Harness::Grok, &payload, &c), json!({}));
@@ -1214,27 +1225,6 @@ mod tests {
         assert_eq!(at("a"), Path::new("/w/r/a"));
         assert_eq!(at("/workspaces/a"), Path::new("/workspaces/a"));
         assert_eq!(at("/abs"), Path::new("/abs"));
-    }
-
-    #[test]
-    fn path_rules_use_the_payload_cwd() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = format!(
-            "[[path.\"{}\".rule]]\nname='p'\nmatch='make'\nslots=3",
-            dir.path().display()
-        );
-        let c = Config::parse(&text, Path::new("t.toml")).unwrap();
-        let mut payload = fixture("codex-bash-nomatch.json");
-        payload["tool_input"]["command"] = json!("make -j");
-        assert_eq!(reply(Harness::Codex, &payload, &c), json!({}));
-        payload["cwd"] = json!(dir.path());
-        let r = reply(Harness::Codex, &payload, &c);
-        assert!(
-            updated(&r)["command"]
-                .as_str()
-                .unwrap()
-                .contains("--rule=p --slots 3")
-        );
     }
 
     /// R5: the allow comes from the match the rewrite was made from. A

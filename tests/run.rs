@@ -337,7 +337,7 @@ fn sigkill_of_the_whole_group_kills_the_job_and_frees_the_slots() {
 
 /// ran_s_lag_followup: a holder SIGKILLed with its job and pruned much
 /// later records about its real life, not the wait for the prune
-/// (smoke_final: 75 s for a 20 s job). The prune comes 4 s after the kill.
+/// (smoke_final: 75 s for a 20 s job). The prune comes 2.5 s after the kill.
 ///
 /// f-flake-bounds: the heartbeat starts after scope setup (up to 2 s), so
 /// a fixed 3 s life recorded anywhere from 0 to 4 s on a loaded host. The
@@ -374,13 +374,13 @@ fn a_late_prune_records_the_holders_life_not_the_prune_delay() {
     kill(-(hog.id() as i32), libc::SIGKILL);
     let life = (now_ms() - start) as f64 / 1000.0;
     hog.wait().unwrap();
-    std::thread::sleep(Duration::from_millis(4000));
+    std::thread::sleep(Duration::from_millis(2500));
     let out = env.cmd(&["--slots", "1", "--", "true"]).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     let runs = common::runs(&env.state);
     let r = runs.iter().find(|r| r["killed"] == "holder").unwrap();
     let ran = r["ran_s"].as_f64().unwrap();
-    // The old bug recorded life + 4 s. Both ends are ms on one clock, and
+    // The old bug recorded life + 2.5 s. Both ends are ms on one clock, and
     // the last beat came before the kill; 0.1 s covers a stepped clock.
     // Below, 0.5 s covers the tick and state write between beats.
     assert!(
@@ -1702,8 +1702,12 @@ fn a_non_leader_job_never_runs_with_its_group_unrecorded() {
 /// `sh -c SCRIPT` as the session leader of a fresh pty, as an interactive
 /// shell's command runs: its group is the terminal's foreground. Returns
 /// the child and the pty master.
-fn on_a_pty(mut cmd: Command) -> (Child, std::fs::File) {
+///
+/// SIGINT is reset ([`default_sigint`]), as on a real terminal: with an
+/// inherited SIG_IGN, no Ctrl-C typed here could end a muzzle job.
+fn on_a_pty(cmd: Command) -> (Child, std::fs::File) {
     use std::os::fd::FromRawFd;
+    let mut cmd = default_sigint(cmd);
     let (mut master, mut slave) = (0, 0);
     // SAFETY: openpty writes two fds; the null pointers are allowed.
     let r = unsafe {
@@ -1933,26 +1937,46 @@ fn ctrl_z_stops_a_script_running_muzzle_and_fg_finishes_it() {
 /// Ctrl-C under `make -j2` with two muzzle-wrapped recipes ends both at
 /// once: it reaches make's group, and each muzzle forwards it to its job.
 /// With the tty lent, only one job got it and the other ran to the end.
+///
+/// The Ctrl-C waits until both jobs run their own script: a recorded group
+/// only means spawned, and a slow start would read as a missed signal.
 #[test]
 fn ctrl_c_under_make_ends_every_muzzle_recipe() {
     let env = Env::new();
-    let recipe = "\t@\"$(MUZZLE)\" run --slots 1 -- sh -c 'sleep 30; echo X-done'";
+    let recipe = "\t@\"$(MUZZLE)\" run --slots 1 -- \
+                  sh -c ': > \"$$1\"; sleep 30; echo X-done' sh ready-$@";
     std::fs::write(
         env.file("Makefile"),
         format!("all: a b\na:\n{recipe}\nb:\n{recipe}\n"),
     )
     .unwrap();
     let mut sh = Interactive::start(&env);
+    let seen = |sh: &Interactive| {
+        let ready = ["a", "b"].map(|t| (t, env.file(&format!("ready-{t}")).exists()));
+        format!(
+            "ready {ready:?}, holders {:?}, output {:?}",
+            env.state().holders,
+            sh.text()
+        )
+    };
     sh.send("make -j2\n");
-    assert!(jobs_running(&env, 2));
+    let started = eventually(Duration::from_secs(15), || {
+        let s = env.state();
+        ["ready-a", "ready-b"].iter().all(|f| env.file(f).exists())
+            && s.holders.len() == 2
+            && s.holders.iter().all(|h| h.pgid.is_some())
+    });
+    assert!(started, "the recipes never started: {}", seen(&sh));
     let at = sh.mark();
     sh.send("\x03");
     // The prompt is back once make and both recipes are gone; a recipe
     // that missed the Ctrl-C keeps it away for 30 s.
     let back = || sh.text()[at..].ends_with(PROMPT);
-    assert!(eventually(Duration::from_secs(5), back), "{:?}", sh.text());
-    assert!(!sh.text().contains("X-done"), "{:?}", sh.text());
-    assert!(eventually(Duration::from_secs(3), || env.state().held() == 0));
+    let returned = eventually(Duration::from_secs(5), back);
+    assert!(returned, "no prompt after Ctrl-C: {}", seen(&sh));
+    assert!(!sh.text().contains("X-done"), "{}", seen(&sh));
+    let released = eventually(Duration::from_secs(3), || env.state().held() == 0);
+    assert!(released, "slots still held: {}", seen(&sh));
 }
 
 /// A harness that runs muzzle in its own foreground group (Popen without

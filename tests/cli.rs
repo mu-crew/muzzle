@@ -16,9 +16,8 @@ fn muzzle(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn every_subcommand_is_implemented() {
-    // `bench run` on a missing trace parses, then fails reading it (125),
-    // which is muzzle failing, not a stub.
+fn bench_run_on_a_missing_trace_exits_125_naming_it() {
+    // It parses, then fails reading the trace: muzzle's failure, not usage.
     let args = [
         "bench",
         "run",
@@ -37,8 +36,7 @@ fn every_subcommand_is_implemented() {
     let out = muzzle(&args);
     assert_eq!(out.status.code(), Some(125), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("not implemented"), "{stderr}");
-    assert!(stderr.contains("reading"), "{stderr}");
+    assert!(stderr.contains("reading /nonexistent/t.jsonl"), "{stderr}");
 }
 
 #[test]

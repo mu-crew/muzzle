@@ -365,33 +365,27 @@ mod tests {
     }
 
     #[test]
-    fn config_slots_replaces_the_stored_budget_without_a_warning() {
-        let mut f = facts();
-        f.config = cfg("slots = 5\n");
-        f.stored = stored(14, 16, 2 * GIB);
-        let r = check(&f);
-        assert_eq!((r.budget, r.budget_source), (Some(5), "config"));
-        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-    }
-
-    #[test]
     fn config_slots_takes_cores_and_ram_from_this_reading() {
         // D17a, state.rs resolve_budget: with `slots =` the next run keeps
         // only the slot count and reads cores and RAM per slot itself, so
         // a container's stored 8 cores / 1 GiB must not reach MemoryMax.
-        let mut f = facts();
-        f.config = cfg("slots = 5\n");
-        f.stored = stored(6, 8, GIB);
-        let r = check(&f);
-        assert_eq!(
-            (r.budget, r.cores, r.ram_per_slot_mb, r.budget_source),
-            (Some(5), Some(16), Some(2048), "config")
-        );
-        assert!(
-            r.warnings.is_empty(),
-            "nothing stored applies: {:?}",
-            r.warnings
-        );
+        // A stored budget that differs only in its slots warns no more.
+        for s in [stored(14, 16, 2 * GIB), stored(6, 8, GIB)] {
+            let mut f = facts();
+            f.config = cfg("slots = 5\n");
+            f.stored = s;
+            let r = check(&f);
+            assert_eq!(
+                (r.budget, r.cores, r.ram_per_slot_mb, r.budget_source),
+                (Some(5), Some(16), Some(2048), "config"),
+                "{s:?}"
+            );
+            assert!(
+                r.warnings.is_empty(),
+                "nothing stored applies: {s:?}: {:?}",
+                r.warnings
+            );
+        }
     }
 
     #[test]

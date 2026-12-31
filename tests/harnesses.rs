@@ -77,10 +77,21 @@ fn reply(command: &str, fixture: &str) -> Value {
 }
 
 #[test]
-fn claude_snippet_matches_bash_and_runs_muzzle_hook_claude() {
-    let (matcher, command) = snippet("claude-code.hooks.json");
-    assert_eq!(matcher, "Bash");
-    assert_eq!(command, "muzzle hook claude");
+fn snippets_match_the_shell_tool_and_run_their_hook() {
+    for (file, matcher, command) in [
+        ("claude-code.hooks.json", "Bash", "muzzle hook claude"),
+        // Muse's shell tool is `bash` (U0). The matcher works read as an
+        // exact name or as a pattern; muzzle checks `tool_name` itself
+        // either way.
+        ("muse.hooks.json", "bash", "muzzle hook claude"),
+        ("grok.hooks.json", "Bash", "muzzle hook grok"),
+    ] {
+        assert_eq!(
+            snippet(file),
+            (matcher.to_string(), command.to_string()),
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -178,15 +189,6 @@ fn codex_snippet_replies_to_stored_payloads() {
 }
 
 #[test]
-fn muse_snippet_matches_bash_and_runs_muzzle_hook_claude() {
-    let (matcher, command) = snippet("muse.hooks.json");
-    // Muse's shell tool is `bash` (U0). The matcher works read as an exact
-    // name or as a pattern; muzzle checks `tool_name` itself either way.
-    assert_eq!(matcher, "bash");
-    assert_eq!(command, "muzzle hook claude");
-}
-
-#[test]
 fn muse_snippet_replies_to_stored_payloads() {
     let (_, cmd) = snippet("muse.hooks.json");
     assert_eq!(
@@ -208,9 +210,7 @@ fn muse_snippet_replies_to_stored_payloads() {
 
 #[test]
 fn grok_snippet_rewrites_in_place_and_passes_the_rewrite() {
-    let (matcher, cmd) = snippet("grok.hooks.json");
-    assert_eq!(matcher, "Bash");
-    assert_eq!(cmd, "muzzle hook grok");
+    let (_, cmd) = snippet("grok.hooks.json");
     let line = "muzzle run --rule=cargo-test --slots 2 -- bash -c 'cargo test --workspace'";
     let r = reply(&cmd, "grok-shell-match.json");
     assert_eq!(r["hookSpecificOutput"]["hookEventName"], "PreToolUse");

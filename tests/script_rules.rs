@@ -697,6 +697,8 @@ fn audit_shell_and_python_input_modes() {
         "cargo \"te\\\nst\"",
         "bash -c $':\\ncargo test'",
         "bash -c $':\\x0acargo test'",
+        // A `#` inside a word starts no comment that hides the `)`.
+        "echo $(echo foo#x); cargo test",
         "echo $(echo foo#x; # a ) and apostrophe '\ncargo test\n)",
         "echo \"$(( $(cargo test) + (1 + 2) ))\"",
         "env - A=1 cargo test",
@@ -733,13 +735,6 @@ fn command_substitution_skips_heredoc_data_before_matching_its_close() {
     }
     let cmd = "echo \"$(cat <<'E'\n)\ncargo test\nE\n)\"";
     assert_eq!(e.rule(cmd), None, "{cmd:?}");
-}
-
-#[test]
-fn command_substitution_preserves_hashes_in_words() {
-    let e = env(CONFIG);
-    let cmd = "echo $(echo foo#x); cargo test";
-    assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
 }
 
 #[test]

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
@@ -89,15 +90,30 @@ impl Env {
     }
 
     /// How often `state.json` is replaced in `secs`: every save stamps
-    /// `updated_ms`.
+    /// `updated_ms`. Parses only the snapshots that differ from the last.
     fn writes(&self, secs: u64) -> usize {
+        let path = self.path("state/muzzle/state.json");
+        let read = |buf: &mut Vec<u8>| {
+            buf.clear();
+            std::fs::File::open(&path)
+                .unwrap()
+                .read_to_end(buf)
+                .unwrap();
+        };
+        let updated_ms = |buf: &[u8]| serde_json::from_slice::<State>(buf).unwrap().updated_ms;
         let deadline = Instant::now() + Duration::from_secs(secs);
-        let mut last = self.state().updated_ms;
+        let (mut last, mut now) = (Vec::new(), Vec::new());
+        read(&mut last);
+        let mut last_ms = updated_ms(&last);
         let mut n = 0;
         while Instant::now() < deadline {
-            let now = self.state().updated_ms;
-            n += usize::from(now != last);
-            last = now;
+            read(&mut now);
+            if now != last {
+                let now_ms = updated_ms(&now);
+                n += usize::from(now_ms != last_ms);
+                last_ms = now_ms;
+                std::mem::swap(&mut last, &mut now);
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         n
