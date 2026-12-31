@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { beforeEach, test } from "node:test";
+import { dirname, join, relative, resolve } from "node:path";
+import { afterEach, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -18,6 +18,7 @@ import {
   forwardsStatus,
   GUARD,
   localStatePath,
+  lastRunConfigHash,
   parseMuzzleStatus,
   REMOTE_BASH,
   REMOTE_MUZZLE_STATUS,
@@ -38,6 +39,7 @@ slots = 1
 `;
 
 let home: string;
+const shutdowns = new Set<() => Promise<void>>();
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "muzzle-ext-test-"));
   mkdirSync(join(home, "config/muzzle"), { recursive: true });
@@ -52,6 +54,15 @@ beforeEach(() => {
   delete (globalThis as any)[GUARD];
   delete (globalThis as any)[REMOTE_BASH];
   delete (globalThis as any)[REMOTE_MUZZLE_STATUS];
+});
+
+afterEach(async () => {
+  try {
+    await Promise.all([...shutdowns].map((shutdown) => shutdown()));
+  } finally {
+    shutdowns.clear();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 type Handler = (event: any, ctx: any) => any;
@@ -103,11 +114,14 @@ function load(
       setWidget: (_k: string, lines: string[] | undefined) => widgets.push(lines),
     },
   };
+  const shutdown = async () => { await emit("session_shutdown", {}); };
   const emit = async (name: string, event: any) => {
+    if (name === "session_shutdown") shutdowns.delete(shutdown);
     let out;
     for (const h of handlers[name] ?? []) out = await h(event, ctx);
     return out;
   };
+  shutdowns.add(shutdown);
   return { emit, entries, status, widgets, handlers };
 }
 
@@ -383,13 +397,14 @@ test("two copies in one pi register once, and a wrapped call gets one result lin
   const second = load(() => BIN, first.handlers);
   assert.deepEqual(
     Object.fromEntries(Object.entries(first.handlers).map(([k, v]) => [k, v.length])),
-    { session_start: 1, tool_call: 1, tool_result: 1, session_shutdown: 1 },
+    { session_start: 1, tool_call: 1, tool_result: 1, tool_execution_end: 1, session_shutdown: 1 },
   );
   const input: Record<string, unknown> = { command: "echo fake-gate" };
   await second.emit("tool_call", call("c", input));
   assert.equal((input.command as string).split(" run --report ").length, 2, input.command as string);
   const r = await second.emit("tool_result", result("c", input, runBash(input.command as string)));
   assert.equal(r.content[0].text.match(/^muzzle: /gm)?.length, 1, r.content[0].text);
+  await second.emit("tool_execution_end", { toolCallId: "c", toolName: "bash", isError: false });
   assert.equal(first.entries.length + second.entries.length, 1);
 });
 
@@ -955,6 +970,7 @@ exit 1
 
   // Config edited (new config_hash) before any new run lands -> suppresses stale banner without calling report.
   writeFileSync(hashFile, "hash2");
+  writeFileSync(join(home, "state/muzzle/runs.jsonl"), JSON.stringify({ rule: "a", cfg: "hash1", agent: "x".repeat(5000) }) + "\n");
   clock += 100_000;
   const edited = load(() => fake, {}, { hasUI: true, queuePollMs: 5000, adviseDelayMs: 10, adviseTtlMs: 60_000, now: () => clock });
   await edited.emit("session_start", {});
@@ -988,8 +1004,13 @@ test("in-extension heuristic ignores fast calls and manual muzzle run, banners a
   assert.deepEqual(widgets, []);
 
   // Two slow manually-wrapped `muzzle run` calls -> not counted as unwrapped.
-  for (const id of ["m1", "m2"]) {
-    const inp = { command: "muzzle run -- sleep 1" };
+  for (const [id, command] of [
+    ["m1", "muzzle run -- sleep 1"],
+    ["m2", "env FOO=1 muzzle run -- sleep 1"],
+    ["m3", "FOO=1 muzzle run -- sleep 1"],
+    ["m4", "timeout 60 muzzle run -- sleep 1"],
+  ]) {
+    const inp = { command };
     await emit("tool_call", call(id, inp));
     clock += 35_000;
     await emit("tool_result", result(id, inp, "ok"));
@@ -1010,4 +1031,63 @@ test("in-extension heuristic ignores fast calls and manual muzzle run, banners a
   assert.equal(widgets.length, 1);
   assert.match(widgets[0]![0], /2 slow unwrapped bash calls \(>=30s\)/);
   await emit("session_shutdown", {});
+});
+
+test("a muzzle found on relative PATH runs from the tool's cwd", async () => {
+  const dir = join(home, "relative-bin");
+  mkdirSync(dir);
+  symlinkSync(BIN, join(dir, "muzzle"));
+  const { emit } = load(() => findMuzzle({
+    platform: "no-platform-package",
+    path: relative(process.cwd(), dir),
+  }));
+  const input = { command: "echo fake-gate" };
+  await emit("tool_call", call("relative", input));
+  assert.match(input.command, /^'\//);
+  assert.equal(execFileSync("bash", ["-c", input.command], { cwd: home, encoding: "utf8" }), "fake-gate\n");
+});
+
+test("a finalized call without tool_result drops its report and status watcher", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const stopPolling = t.mock.method(globalThis, "clearInterval");
+  const originalTerm = process.env.TERM_PROGRAM;
+  process.env.TERM_PROGRAM = "rex";
+  const terminal: string[] = [];
+  const { emit, entries } = load(undefined, {}, { mode: "tui", terminal });
+  try {
+    const input = { command: "echo fake-gate" };
+    await emit("tool_call", call("blocked", input));
+    const report = / --report '([^']+)' /.exec(input.command)?.[1];
+    const status = / --status '([^']+)' /.exec(input.command)?.[1];
+    assert.ok(report && status);
+    const working = "\x1b]7501;state=working:id=muzzle:app=muzzle:msg=eA==\x1b\\";
+    writeFileSync(status, working);
+    t.mock.timers.tick(250);
+    assert.match(terminal.at(-1) ?? "", /state=working:id=muzzle\/0:/);
+    writeFileSync(report, '{"slots":1,"ran_s":1,"waited_s":0}');
+    await emit("tool_execution_end", { toolCallId: "blocked", toolName: "bash", isError: true });
+    assert.equal(existsSync(report), false);
+    assert.equal(existsSync(status), false);
+    assert.equal(stopPolling.mock.callCount(), 1);
+    assert.match(terminal.at(-1) ?? "", /state=clear:id=muzzle\/0/);
+    writeFileSync(status, working);
+    writeFileSync(report, '{"slots":1,"ran_s":1,"waited_s":0}');
+    t.mock.timers.tick(250);
+    assert.equal(terminal.filter((line) => line.includes("state=working")).length, 1);
+    assert.equal(await emit("tool_result", result("blocked", input, "")), undefined);
+    assert.deepEqual(entries, []);
+  } finally {
+    await emit("session_shutdown", {});
+    if (originalTerm === undefined) delete process.env.TERM_PROGRAM;
+    else process.env.TERM_PROGRAM = originalTerm;
+  }
+});
+
+test("the tail reader finds the latest run hash across multiple read blocks", () => {
+  const path = join(home, "runs.jsonl");
+  const long = JSON.stringify({ cfg: "new", agent: "agent☃".repeat(1500) });
+  writeFileSync(path, '{"cfg":"old"}\n' + long + "\n \n");
+  assert.equal(lastRunConfigHash(path), "new");
+  writeFileSync(path, long);
+  assert.equal(lastRunConfigHash(path), "new");
 });

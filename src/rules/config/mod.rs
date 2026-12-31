@@ -401,8 +401,8 @@ impl Config {
     /// Distinct rule names across the global list and every table: what
     /// doctor counts.
     pub fn rule_count(&self) -> usize {
-        self.patterns()
-            .map(|(n, _)| n)
+        self.entries()
+            .map(|e| e.name.as_str())
             .collect::<HashSet<_>>()
             .len()
     }
@@ -414,10 +414,14 @@ impl Config {
     /// Every entry that sets a matcher, global and in tables, in file
     /// order: what doctor probes.
     pub fn patterns(&self) -> impl Iterator<Item = (&str, &Matcher)> {
+        self.entries()
+            .filter_map(|e| e.matcher.as_ref().map(|m| (e.name.as_str(), m)))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.global
             .iter()
             .chain(self.tables.iter().flat_map(|t| &t.entries))
-            .filter_map(|e| e.matcher.as_ref().map(|m| (e.name.as_str(), m)))
     }
 }
 

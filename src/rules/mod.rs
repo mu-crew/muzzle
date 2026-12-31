@@ -264,6 +264,10 @@ pub fn wrap_main(args: &WrapArgs) -> anyhow::Result<ExitCode> {
         Ok(c) => c,
         Err(code) => return Ok(code),
     };
+    if args.with_grace && shell::runs_muzzle(&args.command) {
+        println!("{}", json!({ "command": null, "already_wrapped": true }));
+        return Ok(ExitCode::SUCCESS);
+    }
     let v = match wrap(&config, &args.command, &cwd, args.timeout) {
         Some(w) => json!({ "command": w.command, "rule": w.rule, "slots": w.slots }),
         // H4.4: only with the flag; without it the reply is as it was.

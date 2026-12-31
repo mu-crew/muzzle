@@ -13,7 +13,11 @@
 /// Split `text` into simple commands, each a list of unquoted words.
 /// Command substitutions come out as commands of their own.
 pub fn commands(text: &str) -> Vec<Vec<String>> {
-    lex(text).out
+    lex(text)
+        .out
+        .into_iter()
+        .filter(|words| !words.is_empty())
+        .collect()
 }
 
 /// H1: cap on the body kept for one heredoc or here-string. Longer ones
@@ -28,19 +32,26 @@ pub struct Cmd {
     /// target stdin the last one wins, as in bash; a later `< file` takes
     /// stdin away from them. `None` for a file or no redirect at all.
     pub stdin: Option<String>,
-    /// Targets of `>`, `>>`, `>|` and `1>` (fd 1 only), as written with
-    /// quotes removed.
-    pub writes: Vec<String>,
+    /// File targets of stdout redirections, with quotes removed.
+    pub writes: Vec<Output>,
+    pub scope: usize,
     /// Indexes into `words` of the words that had a command substitution
     /// lifted out of them: what is left is only part of the value.
     pub dynamic: Vec<usize>,
 }
 
-/// [`commands`] with each command's stdin heredoc or here-string and
-/// output redirect targets (H1). Same order and length as [`commands`].
-pub fn commands_full(text: &str) -> Vec<Cmd> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub target: String,
+    pub append: bool,
+}
+
+/// Simple commands with redirect metadata, and the parent of each shell
+/// scope. The root scope has index 0.
+pub fn commands_full(text: &str) -> (Vec<Cmd>, Vec<usize>) {
     let lx = lex(text);
-    lx.out
+    let cmds = lx
+        .out
         .into_iter()
         .zip(lx.meta)
         .map(|(words, m)| Cmd {
@@ -48,8 +59,10 @@ pub fn commands_full(text: &str) -> Vec<Cmd> {
             stdin: m.stdin,
             writes: m.writes,
             dynamic: m.dynamic,
+            scope: m.scope,
         })
-        .collect()
+        .collect();
+    (cmds, lx.parents)
 }
 
 /// [`commands`] with the byte offset in `text` where each word starts
@@ -61,6 +74,7 @@ pub fn command_spans(text: &str) -> Vec<Vec<(String, usize)>> {
     lx.out
         .into_iter()
         .zip(lx.starts)
+        .filter(|(words, _)| !words.is_empty())
         .map(|(ws, ss)| {
             ws.into_iter()
                 .zip(
@@ -85,6 +99,8 @@ fn lex_depth(text: &str, depth: usize) -> Lexer {
         chars: text.chars().collect(),
         at: 0,
         depth,
+        scope: 0,
+        parents: vec![0],
         out: Vec::new(),
         starts: Vec::new(),
         words: Vec::new(),
@@ -103,6 +119,8 @@ struct Lexer {
     chars: Vec<char>,
     at: usize,
     depth: usize,
+    scope: usize,
+    parents: Vec<usize>,
     out: Vec<Vec<String>>,
     /// Char index in the text where each word of `out` starts.
     starts: Vec<Vec<usize>>,
@@ -122,8 +140,9 @@ struct Lexer {
 
 #[derive(Default)]
 struct Meta {
+    scope: usize,
     stdin: Option<String>,
-    writes: Vec<String>,
+    writes: Vec<Output>,
     dynamic: Vec<usize>,
 }
 
@@ -141,7 +160,7 @@ enum Stdin {
 
 #[derive(Default)]
 struct Pending {
-    writes: Vec<String>,
+    writes: Vec<Output>,
     dynamic: Vec<usize>,
     stdin: Stdin,
     /// `(delimiter, <<-)` of every heredoc, stdin or not: all have a body.
@@ -167,15 +186,16 @@ impl Lexer {
             _ => None,
         };
         let mut meta = Meta {
+            scope: self.scope,
             stdin: None,
             writes: cur.writes,
             dynamic: cur.dynamic,
         };
-        let has_words = !self.words.is_empty();
+        let keep = !self.words.is_empty() || !meta.writes.is_empty();
         if let Stdin::Here(t) = cur.stdin {
             meta.stdin = Some(t);
         }
-        if has_words {
+        if keep {
             self.out.push(std::mem::take(&mut self.words));
             self.starts.push(std::mem::take(&mut self.word_starts));
             self.meta.push(meta);
@@ -186,7 +206,7 @@ impl Lexer {
             self.queue.push(Queued {
                 delim,
                 strip,
-                owner: (has_words && chosen == Some(i)).then(|| self.out.len() - 1),
+                owner: (keep && chosen == Some(i)).then(|| self.out.len() - 1),
             });
         }
     }
@@ -200,9 +220,19 @@ impl Lexer {
                     self.end_command();
                     self.read_heredocs();
                 }
+                '&' if self.peek(1) == Some('>') => {
+                    self.at += 1;
+                    self.redirect(None);
+                }
                 ';' | '&' | '|' | '(' | ')' => {
                     self.at += 1;
                     self.end_command();
+                    if c == '(' {
+                        self.parents.push(self.scope);
+                        self.scope = self.parents.len() - 1;
+                    } else if c == ')' {
+                        self.scope = self.parents[self.scope];
+                    }
                 }
                 '#' => {
                     while self.peek(0).is_some_and(|c| c != '\n') {
@@ -284,28 +314,24 @@ impl Lexer {
             return;
         }
         let output = self.peek(0) == Some('>');
-        while matches!(self.peek(0), Some('<' | '>' | '|')) {
+        self.at += 1;
+        let append = output && self.peek(0) == Some('>');
+        let dup = self.peek(0) == Some('&');
+        if append || dup || (output && self.peek(0) == Some('|')) {
             self.at += 1;
-        }
-        if self.peek(0) == Some('&') {
-            // `>&2`, `>&-`: the target is glued on.
-            self.at += 1;
-            while self.peek(0).is_some_and(|c| c.is_ascii_digit() || c == '-') {
-                self.at += 1;
-            }
-            // `0<&3` makes another descriptor stdin: no heredoc feeds it.
-            if !output && stdin {
-                self.cur.stdin = Stdin::Other;
-            }
-            return;
         }
         self.blanks();
+        self.lifted = false;
         let target = self.word();
-        if output {
-            if fd.is_none_or(|n| n == 1) && !target.is_empty() {
-                self.cur.writes.push(target);
+        let destination = fd.unwrap_or(u32::from(output));
+        if dup {
+            // Duplicating fd 0 onto itself leaves its previous input intact.
+            if destination == 0 && target.parse::<u32>() != Ok(0) {
+                self.cur.stdin = Stdin::Other;
             }
-        } else if stdin {
+        } else if output && destination == 1 && !target.is_empty() && !self.lifted {
+            self.cur.writes.push(Output { target, append });
+        } else if destination == 0 {
             self.cur.stdin = Stdin::Other;
         }
     }
@@ -393,11 +419,12 @@ impl Lexer {
                                 self.at += 1;
                                 break;
                             }
+                            '\\' if self.peek(1) == Some('\n') => self.at += 2,
                             '\\' if matches!(self.peek(1), Some('"' | '\\' | '$' | '`')) => {
                                 w.push(self.peek(1).unwrap_or_default());
                                 self.at += 2;
                             }
-                            '$' if self.peek(1) == Some('(') => self.substitution(),
+                            '$' if self.peek(1) == Some('(') => self.dollar_parens(),
                             '`' => self.backticks(),
                             _ => {
                                 w.push(c);
@@ -406,32 +433,11 @@ impl Lexer {
                         }
                     }
                 }
-                '$' if self.peek(1) == Some('(') => self.substitution(),
-                // f-ansi-c: `$'…'` takes backslash escapes, so `\'` stays
-                // inside. Other escapes keep their backslash: no command
-                // word needs `\n` decoded.
+                '$' if self.peek(1) == Some('(') => self.dollar_parens(),
                 '$' if self.peek(1) == Some('\'') => {
                     self.quoted = true;
                     self.at += 2;
-                    while let Some(c) = self.peek(0) {
-                        self.at += 1;
-                        match c {
-                            '\'' => break,
-                            '\\' => match self.peek(0) {
-                                Some(e @ ('\'' | '\\')) => {
-                                    w.push(e);
-                                    self.at += 1;
-                                }
-                                Some(e) => {
-                                    w.push('\\');
-                                    w.push(e);
-                                    self.at += 1;
-                                }
-                                None => {}
-                            },
-                            _ => w.push(c),
-                        }
-                    }
+                    w.push_str(&self.ansi_c_word());
                 }
                 '`' => self.backticks(),
                 _ => {
@@ -443,14 +449,129 @@ impl Lexer {
         w
     }
 
+    /// Decode Bash ANSI-C quoting before the resulting word is used, for
+    /// instance as an inline script. Hex and octal escapes represent bytes.
+    fn ansi_c_word(&mut self) -> String {
+        let mut bytes = Vec::new();
+        while let Some(c) = self.peek(0) {
+            self.at += 1;
+            if c == '\'' {
+                break;
+            }
+            if c != '\\' {
+                bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                continue;
+            }
+            let Some(escaped) = self.peek(0) else { break };
+            self.at += 1;
+            let byte = match escaped {
+                'a' => 7,
+                'b' => 8,
+                'e' | 'E' => 27,
+                'f' => 12,
+                'n' => b'\n',
+                'r' => b'\r',
+                't' => b'\t',
+                'v' => 11,
+                '\\' | '\'' | '"' | '?' => escaped as u8,
+                'x' if self.peek(0).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                    self.escape_digits(16, 2) as u8
+                }
+                '0'..='7' => {
+                    self.at -= 1;
+                    self.escape_digits(8, 3) as u8
+                }
+                'u' | 'U' if self.peek(0).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                    let value = self.escape_digits(16, if escaped == 'u' { 4 } else { 8 });
+                    if let Some(c) = char::from_u32(value) {
+                        bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                    continue;
+                }
+                'c' if self.peek(0).is_some_and(|c| c.is_ascii() && c != '\'') => {
+                    let control = self.peek(0).unwrap_or_default();
+                    self.at += 1;
+                    if control == '?' {
+                        127
+                    } else {
+                        control.to_ascii_uppercase() as u8 & 31
+                    }
+                }
+                _ => {
+                    bytes.push(b'\\');
+                    bytes.extend_from_slice(escaped.encode_utf8(&mut [0; 4]).as_bytes());
+                    continue;
+                }
+            };
+            bytes.push(byte);
+        }
+        bytes.truncate(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn escape_digits(&mut self, radix: u32, limit: usize) -> u32 {
+        let mut value = 0;
+        for _ in 0..limit {
+            let Some(digit) = self.peek(0).and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            self.at += 1;
+            value = value * radix + digit;
+        }
+        value
+    }
+
+    fn dollar_parens(&mut self) {
+        if self.peek(2) != Some('(') {
+            self.substitution();
+            return;
+        }
+        // Arithmetic itself has no command words, but may execute an
+        // embedded command substitution. Its value is unknown to the lexer.
+        self.lifted = true;
+        self.at += 3;
+        let mut depth = 2;
+        while let Some(c) = self.peek(0) {
+            match c {
+                '$' if self.peek(1) == Some('(') && self.peek(2) != Some('(') => {
+                    self.substitution();
+                    continue;
+                }
+                '`' => {
+                    self.backticks();
+                    continue;
+                }
+                '\\' if self.peek(1).is_some() => self.at += 1,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            self.at += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+
     /// `$( … )`, matched by depth, skipping quoted parentheses.
     fn substitution(&mut self) {
         self.at += 2;
         let start = self.at;
         let mut depth = 1;
         let mut quote = None;
+        let mut word_start = true;
         while let Some(c) = self.peek(0) {
             match (quote, c) {
+                (None, '#') if word_start => {
+                    while self.peek(0).is_some_and(|c| c != '\n') {
+                        self.at += 1;
+                    }
+                    continue;
+                }
+                (None, '\\') if self.peek(1) == Some('\n') => {
+                    self.at += 2;
+                    continue;
+                }
                 // `$'…'`, marked by `$`: only `'` closes it, `\` escapes.
                 (None, '$') if self.peek(1) == Some('\'') => {
                     quote = Some('$');
@@ -471,6 +592,7 @@ impl Lexer {
                 }
                 _ => {}
             }
+            word_start = quote.is_none() && " \t\n;&|()<>".contains(c);
             self.at += 1;
         }
         self.at = self.at.min(self.chars.len());
@@ -502,8 +624,15 @@ impl Lexer {
             return;
         }
         let lx = lex_depth(inner, self.depth + 1);
+        let scope_base = self.parents.len();
+        self.parents.push(self.scope);
+        self.parents
+            .extend(lx.parents.into_iter().skip(1).map(|p| p + scope_base));
         self.out.extend(lx.out);
-        self.meta.extend(lx.meta);
+        self.meta.extend(lx.meta.into_iter().map(|mut m| {
+            m.scope += scope_base;
+            m
+        }));
         self.starts.extend(
             lx.starts
                 .into_iter()
@@ -695,8 +824,7 @@ fn strip_options<'a>(wr: &Wrapper, env: bool, mut words: &'a [String]) -> &'a [S
     while let Some(next) = words.first() {
         let n = next.as_str();
         if n == "--" {
-            words = &words[1..];
-            break;
+            return &words[(1 + positional).min(words.len())..];
         }
         if let Some(long) = n.strip_prefix("--") {
             let takes = !long.contains('=') && wr.long_args.contains(&n);
@@ -704,12 +832,15 @@ fn strip_options<'a>(wr: &Wrapper, env: bool, mut words: &'a [String]) -> &'a [S
         } else if n.len() > 1 && n.starts_with('-') {
             // `-s KILL`, but `-sKILL` carries its own argument.
             let opts = &n[1..];
+            if wr.name == "command" && opts.contains(['v', 'V']) {
+                return &[];
+            }
             let takes = opts
                 .char_indices()
                 .find(|&(_, c)| wr.short_args.contains(c))
                 .is_some_and(|(i, c)| i + c.len_utf8() == opts.len());
             words = &words[if takes { 2 } else { 1 }.min(words.len())..];
-        } else if env && is_assignment(n) {
+        } else if env && (n == "-" || is_assignment(n)) {
             words = &words[1..];
         } else if positional > 0 {
             positional -= 1;
@@ -987,6 +1118,8 @@ pub(super) struct ShellArgs<'a> {
     pub c: bool,
     /// `-n` was given: nothing runs.
     pub n: bool,
+    /// The shell uses stdin even if operands follow its options.
+    pub stdin: bool,
     /// The words past the options and their arguments.
     pub rest: &'a [String],
 }
@@ -1035,12 +1168,13 @@ pub(super) fn shell_args<'a>(shell: &str, words: &'a [String]) -> ShellArgs<'a> 
         "bash" | "sh" => &['o', 'O'],
         _ => &['o'],
     };
-    let (mut c, mut n, mut at) = (false, false, 0);
+    let (mut c, mut n, mut stdin, mut at) = (false, false, false, 0);
     while let Some(w) = words.get(at) {
         let w = w.as_str();
         let long = w.strip_prefix("--").or_else(|| w.strip_prefix('-'));
         at += match w {
             "--" | "-" => {
+                stdin |= w == "-";
                 at += 1;
                 break;
             }
@@ -1058,9 +1192,13 @@ pub(super) fn shell_args<'a>(shell: &str, words: &'a [String]) -> ShellArgs<'a> 
                     opts = &opts[..i];
                     takes = Some(1);
                 }
-                if w.starts_with('-') {
-                    c |= opts.contains('c');
-                    n |= opts.contains('n');
+                let set = w.starts_with('-');
+                c |= set && opts.contains('c');
+                if opts.contains('n') {
+                    n = set;
+                }
+                if opts.contains('s') {
+                    stdin = set;
                 }
                 takes.unwrap_or_else(|| 1 + opts.matches(arg_letters).count())
             }
@@ -1070,6 +1208,7 @@ pub(super) fn shell_args<'a>(shell: &str, words: &'a [String]) -> ShellArgs<'a> 
     ShellArgs {
         c,
         n,
+        stdin,
         rest: &words[at.min(words.len())..],
     }
 }
@@ -1082,7 +1221,7 @@ pub(super) fn shell_script(words: &[String]) -> Option<&str> {
         return None;
     }
     let args = shell_args(sh, rest);
-    args.c.then(|| args.rest.first().map(String::as_str))?
+    (args.c && !args.n).then(|| args.rest.first().map(String::as_str))?
 }
 
 /// How each container tool's entry verb is spelled after its name. The
@@ -1092,32 +1231,112 @@ fn tool_enters(words: &[String]) -> bool {
     let Some((tool, rest)) = words.split_first() else {
         return false;
     };
-    let (verbs, middles): (&[&str], &[&str]) = match base(tool) {
+    let tool = base(tool);
+    let rest = match tool {
         "distrobox-enter" => return true,
-        "distrobox" => (&["enter"], &[]),
-        "toolbox" => (&["run", "enter"], &[]),
-        "podman" | "docker" => (&["exec"], &["container", "compose"]),
-        "docker-compose" | "podman-compose" => (&["exec", "run"], &[]),
+        "docker" => container_options(
+            rest,
+            "cHl",
+            &[
+                "config",
+                "context",
+                "host",
+                "log-level",
+                "tlscacert",
+                "tlscert",
+                "tlskey",
+            ],
+        ),
+        "podman" => container_options(
+            rest,
+            "c",
+            &[
+                "cgroup-manager",
+                "conmon",
+                "connection",
+                "db-backend",
+                "events-backend",
+                "hooks-dir",
+                "identity",
+                "log-level",
+                "module",
+                "network-cmd-path",
+                "network-config-dir",
+                "out",
+                "root",
+                "runroot",
+                "runtime",
+                "runtime-flag",
+                "ssh",
+                "storage-driver",
+                "storage-opt",
+                "tmpdir",
+                "url",
+                "volumepath",
+            ],
+        ),
+        "docker-compose" | "podman-compose" => compose_options(rest),
+        "toolbox" => container_options(rest, "cdir", &["container", "distro", "image", "release"]),
+        "distrobox" => container_options(rest, "", &[]),
         _ => return false,
     };
-    // Global options may sit in between (`docker -H x exec`, `docker
-    // compose -f x.yml exec`): a few words, each an option, an option's
-    // argument or a middle noun.
-    let mut after_opt = false;
-    for w in rest.iter().take(6) {
-        let w = w.as_str();
-        if verbs.contains(&w) {
-            return true;
+    let Some((verb, tail)) = rest.split_first() else {
+        return false;
+    };
+    match (tool, verb.as_str()) {
+        ("toolbox", "run" | "enter") | ("distrobox", "enter") => true,
+        ("docker" | "podman", "exec") | ("docker-compose" | "podman-compose", "exec" | "run") => {
+            true
         }
-        if w.starts_with('-') {
-            after_opt = !w.contains('=');
-        } else if middles.contains(&w) || after_opt {
-            after_opt = false;
-        } else {
-            return false;
+        ("docker" | "podman", "container") => tail.first().is_some_and(|v| v == "exec"),
+        ("docker" | "podman", "compose") => {
+            compose_options(tail).first().is_some_and(|v| v == "exec")
         }
+        _ => false,
     }
-    false
+}
+
+fn compose_options(words: &[String]) -> &[String] {
+    container_options(
+        words,
+        "fp",
+        &[
+            "ansi",
+            "env-file",
+            "file",
+            "parallel",
+            "profile",
+            "progress",
+            "project-directory",
+            "project-name",
+        ],
+    )
+}
+
+/// Return the verb after global options, skipping known values even when
+/// they happen to have the same spelling as the verb (D16a).
+fn container_options<'a>(
+    mut words: &'a [String],
+    short_args: &str,
+    long_args: &[&str],
+) -> &'a [String] {
+    while let Some(word) = words.first() {
+        if word == "--" {
+            return &words[1..];
+        }
+        let takes = if let Some(long) = word.strip_prefix("--") {
+            long_args.contains(&long)
+        } else if let Some(short) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
+            short
+                .char_indices()
+                .find(|&(_, c)| short_args.contains(c))
+                .is_some_and(|(i, c)| i + c.len_utf8() == short.len())
+        } else {
+            break;
+        };
+        words = &words[(1 + usize::from(takes)).min(words.len())..];
+    }
+    words
 }
 
 /// One simple command enters a container, directly, through wrappers, or
@@ -1141,8 +1360,15 @@ mod tests {
 
     fn full(text: &str) -> Vec<(Vec<String>, Option<String>, Vec<String>)> {
         commands_full(text)
+            .0
             .into_iter()
-            .map(|c| (c.words, c.stdin, c.writes))
+            .map(|c| {
+                (
+                    c.words,
+                    c.stdin,
+                    c.writes.into_iter().map(|w| w.target).collect(),
+                )
+            })
             .collect()
     }
 
@@ -1521,7 +1747,7 @@ mod tests {
             ),
         ] {
             assert_eq!(commands(cmd), expected, "{cmd:?}");
-            let full = commands_full(cmd);
+            let full = commands_full(cmd).0;
             assert_eq!(full.len(), expected.len(), "{cmd:?}");
             for span_cmd in command_spans(cmd) {
                 for (_, off) in span_cmd {
@@ -1535,7 +1761,7 @@ mod tests {
         assert_eq!(spans[0][0], ("cargo".into(), utf8.find("cargo").unwrap()));
         assert_eq!(spans[0][1], ("test".into(), utf8.find("test").unwrap()));
         // Verify redirect metadata for here-string ending in `\`.
-        assert_eq!(commands_full("cat <<<\\")[0].stdin, Some(String::new()));
+        assert_eq!(commands_full("cat <<<\\").0[0].stdin, Some(String::new()));
         // Deeply nested `$(` must not overflow the stack.
         let deep = "$(".repeat(10_000);
         assert!(commands(&deep).is_empty());

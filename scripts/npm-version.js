@@ -18,7 +18,15 @@ const packages = [
 if (process.argv[2] === "--check") {
   const tag = process.argv[3]?.replace(/^refs\/tags\//, "").replace(/^v/, "");
   const mismatches = packages
-    .map((file) => [file, JSON.parse(fs.readFileSync(path.join(root, file))).version])
+    .flatMap((file) => {
+      const manifest = JSON.parse(fs.readFileSync(path.join(root, file)));
+      return [
+        [file, manifest.version],
+        ...Object.entries(manifest.optionalDependencies ?? {}).map(
+          ([name, value]) => [`${file} optionalDependencies.${name}`, value],
+        ),
+      ];
+    })
     .filter(([, packageVersion]) => packageVersion !== version);
   if (tag !== version) mismatches.unshift(["tag", tag ?? "missing"]);
   if (mismatches.length) {

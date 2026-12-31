@@ -31,10 +31,10 @@
 // the call as it is. A throwing tool_call handler blocks the tool in pi, so
 // every path is caught.
 import { execFile } from "node:child_process";
-import { accessSync, closeSync, constants, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve as resolvePath } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const PLATFORM_PACKAGES: Record<string, string> = {
@@ -103,7 +103,7 @@ export function findMuzzle(opts: FindOptions = {}): string | null {
   }
   for (const dir of (opts.path ?? process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, "muzzle");
+    const candidate = resolvePath(dir, "muzzle");
     if (isExecutable(candidate) && !isScript(candidate)) return candidate;
   }
   return null;
@@ -186,7 +186,12 @@ export function resultLine(r: Report): string {
   return `muzzle: waited ${Math.round(r.waited_s)}s for ${r.slots} slots, ran ${Math.round(r.ran_s)}s`;
 }
 
-function wrap(bin: string, command: string, cwd: string, timeout?: number): Promise<string | null> {
+interface WrapReply {
+  command: string | null;
+  alreadyWrapped: boolean;
+}
+
+function wrap(bin: string, command: string, cwd: string, timeout?: number): Promise<WrapReply> {
   const args = ["wrap", "--json", "--with-grace", "--cwd", cwd];
   if (typeof timeout === "number") args.push("--timeout", String(timeout));
   args.push("--", command);
@@ -195,7 +200,10 @@ function wrap(bin: string, command: string, cwd: string, timeout?: number): Prom
       if (err) return reject(new Error(stderr.trim() || err.message));
       try {
         const reply = JSON.parse(stdout);
-        resolve(typeof reply.command === "string" ? reply.command : null);
+        resolve({
+          command: typeof reply.command === "string" ? reply.command : null,
+          alreadyWrapped: reply.already_wrapped === true,
+        });
       } catch (e) {
         reject(e);
       }
@@ -314,20 +322,28 @@ export interface AdviseCache {
   banner: string | null;
 }
 
-/** Read the last run's `cfg` hash from the tail of runs.jsonl (O(1), no full scan). */
+/** Read one record from the tail of runs.jsonl without scanning older runs. */
 export function lastRunConfigHash(runsPath: string): string | null {
   let fd: number | undefined;
   try {
-    const size = statSync(runsPath).size;
-    if (size === 0) return null;
-    const len = Math.min(size, 4096);
-    const buf = Buffer.alloc(len);
     fd = openSync(runsPath, "r");
-    readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString("utf8").trimEnd().split("\n");
-    const last = lines[lines.length - 1];
-    if (!last) return null;
-    const parsed = JSON.parse(last);
+    let end = fstatSync(fd).size;
+    const chunks: Buffer[] = [];
+    while (end > 0) {
+      const start = Math.max(0, end - 4096);
+      const buf = Buffer.alloc(end - start);
+      let len = readSync(fd, buf, 0, buf.length, start);
+      end = start;
+      if (chunks.length === 0) {
+        // JSON whitespace after the latest record, including blank lines.
+        while (len > 0 && (buf[len - 1] === 32 || (buf[len - 1]! >= 9 && buf[len - 1]! <= 13))) len--;
+      }
+      if (len === 0) continue;
+      const newline = buf.lastIndexOf(10, len - 1);
+      chunks.push(buf.subarray(newline + 1, len));
+      if (newline >= 0) break;
+    }
+    const parsed = JSON.parse(Buffer.concat(chunks.reverse()).toString("utf8"));
     return typeof parsed?.cfg === "string" ? parsed.cfg : null;
   } catch {
     return null;
@@ -540,6 +556,7 @@ export function createExtension(deps: Deps = {}) {
     const now = deps.now ?? (() => Date.now());
     let queueTimer: ReturnType<typeof setTimeout> | undefined;
     let adviseTimer: ReturnType<typeof setTimeout> | undefined;
+    let adviseCheck: Promise<void> | undefined;
     let queueGen = 0;
     const unwrappedStarted = new Map<string, number>();
     let unwrappedSlowCount = 0;
@@ -672,7 +689,11 @@ export function createExtension(deps: Deps = {}) {
         const gen = queueGen;
         adviseTimer = setTimeout(() => {
           adviseTimer = undefined;
-          void runAdviseCheck(gen);
+          const check = runAdviseCheck(gen).catch(() => {});
+          adviseCheck = check;
+          void check.then(() => {
+            if (adviseCheck === check) adviseCheck = undefined;
+          });
         }, adviseDelayMs);
         adviseTimer.unref?.();
       }
@@ -697,22 +718,18 @@ export function createExtension(deps: Deps = {}) {
         // Belt and braces for the guard: our own rewrite is never rewritten.
         if (input.command.startsWith(`${shellQuote(bin)} run `)) return;
         const timeout = typeof input.timeout === "number" ? input.timeout : undefined;
-        const wrapped = await wrap(bin, input.command, ctx.cwd, timeout);
+        const gen = queueGen;
+        const { command: wrapped, alreadyWrapped } = await wrap(bin, input.command, ctx.cwd, timeout);
+        if (gen !== queueGen) return;
         if (wrapWarned) {
           wrapWarned = false;
           warn(ctx, undefined);
         }
         if (wrapped === null || !wrapped.startsWith("muzzle run ")) {
-          // Do not count commands that already invoke `muzzle run` manually.
-          if (!/(?:^|[;&|]\s*|\/)muzzle\s+run\b/.test(input.command)) {
-            const ts = now();
-            // Prune stale entries from blocked/aborted calls that never emit tool_result.
-            if (unwrappedStarted.size >= 64) {
-              for (const [k, t] of unwrappedStarted) {
-                if (ts - t > 3_600_000) unwrappedStarted.delete(k);
-              }
-            }
-            unwrappedStarted.set(event.toolCallId, ts);
+          // Older binaries don't report already_wrapped. Keep their
+          // straightforward manual-wrap check as a fallback.
+          if (!alreadyWrapped && !/(?:^|[;&|]\s*|\/)muzzle\s+run\b/.test(input.command)) {
+            unwrappedStarted.set(event.toolCallId, now());
           }
           return;
         }
@@ -783,6 +800,18 @@ export function createExtension(deps: Deps = {}) {
       return { content, structuredContent: event.structuredContent };
     });
 
+    // Pi skips tool_result for calls blocked or aborted before execution.
+    // Every call emits tool_execution_end after any tool_result handler.
+    pi.on("tool_execution_end", ({ toolCallId }) => {
+      unwatch(toolCallId);
+      unwrappedStarted.delete(toolCallId);
+      const report = pending.get(toolCallId);
+      if (report !== undefined) {
+        pending.delete(toolCallId);
+        rmSync(report, { force: true });
+      }
+    });
+
     pi.on("session_shutdown", async () => {
       stopQueuePoll();
       for (const id of [...watched.keys()]) unwatch(id);
@@ -790,6 +819,7 @@ export function createExtension(deps: Deps = {}) {
       if (reportDir) rmSync(reportDir, { recursive: true, force: true });
       reportDir = undefined;
       pending.clear();
+      await adviseCheck;
     });
   };
 }

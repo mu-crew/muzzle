@@ -490,8 +490,8 @@ fn wrap_with_grace_wraps_only_what_is_not_light() {
         json!({"command": null})
     );
     assert_eq!(
-        wrap("muzzle run -- ./mytool", &g, None),
-        json!({"command": null})
+        wrap("env A=1 muzzle run -- ./mytool", &g, None),
+        json!({"command": null, "already_wrapped": true})
     );
     // The config's grace_s is the fallback; the env var wins.
     let e2 = env("grace_s = 3\ngrace_max_slots = 2");
@@ -675,4 +675,134 @@ fn matcherless_script_heavy_tunes_the_builtin() {
     assert_eq!(r["class"], "normal");
     let e = env("[[rule]]\nname = 'script-heavy'\nenabled = false");
     assert_eq!(v(&e)["slots"], Value::Null);
+}
+
+#[test]
+fn audit_shell_and_python_input_modes() {
+    let e = env(CONFIG);
+    for cmd in [
+        "python3 -- - <<'PY'\nimport subprocess; subprocess.run(['cargo', 'test'])\nPY",
+        "python3 -Ic 'import subprocess; subprocess.run([\"cargo\", \"test\"])'",
+        "python3 -Ic'import subprocess; subprocess.run([\"cargo\", \"test\"])'",
+        "bash -n +n -c 'cargo test'",
+        "bash <<'EOF' &>out\ncargo test\nEOF",
+        "bash <<'EOF' 0<&0\ncargo test\nEOF",
+        "bash <<'EOF' <& 0\ncargo test\nEOF",
+        "cargo &>out test",
+        "cargo \"te\\\nst\"",
+        "bash -c $':\\ncargo test'",
+        "bash -c $':\\x0acargo test'",
+        "echo $(# a ) and apostrophe '\ncargo test\n)",
+        "echo \"$(( $(cargo test) + (1 + 2) ))\"",
+        "env - A=1 cargo test",
+        "timeout -- 3 cargo test",
+    ] {
+        assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
+    }
+    for cmd in [
+        "bash -nc 'cargo test'",
+        "bash -s check.sh <<'EOF'\nprintf light\nEOF",
+        "echo $((cargo(test)))",
+        "echo \"$((cargo(test)))\"",
+        "echo $(echo foo#x); true",
+        "command -v cargo test",
+        "command -pV cargo test",
+    ] {
+        e.write("check.sh", "cargo test\n");
+        assert_eq!(e.rule(cmd), None, "{cmd:?}");
+    }
+    assert!(is(e.rule("command -p -- cargo test"), "cargo-test"));
+}
+
+#[test]
+fn audit_shell_cwd_and_heredoc_writes() {
+    let e = env(CONFIG);
+    e.write("check.sh", "cargo test\n");
+    let file = e.cwd().join("written.sh");
+    e.write("sub/check.sh", "printf light\n");
+    for cmd in [
+        "echo $(cd sub); bash ./check.sh".to_string(),
+        "echo $( (cd sub); bash ./check.sh )".to_string(),
+        "echo `cd sub`; bash ./check.sh".to_string(),
+        "(cd sub); bash ./check.sh".to_string(),
+        format!(
+            "cd \"$UNKNOWN\"; cd '{}'; bash ./check.sh",
+            e.cwd().display()
+        ),
+        format!(
+            "cat > written.sh <<'EOF'\ncargo test\nEOF\nbash '{}'",
+            file.display()
+        ),
+        "bash -n +n ./check.sh".to_string(),
+    ] {
+        assert!(is(e.rule(&cmd), "cargo-test"), "{cmd:?}");
+    }
+    for cmd in [
+        "(cd sub; bash ./check.sh)",
+        "{ cd sub; }; bash ./check.sh",
+        "cat > check.sh <<'EOF'\ncargo test\nEOF\nprintf light > check.sh; bash ./check.sh",
+        "cat > check.sh <<'EOF'\ncargo test\nEOF\n>check.sh; bash ./check.sh",
+        "cat > check.sh <<'EOF'\ncargo test\nEOF\ntee check.sh <<<'printf light'; bash ./check.sh",
+    ] {
+        assert_eq!(e.rule(cmd), None, "{cmd:?}");
+    }
+    assert!(is(
+        e.rule("cat > check.sh <<'EOF'\ncargo test\nEOF\ncat >> check.sh <<<'printf light'; bash ./check.sh"),
+        "cargo-test"
+    ));
+}
+
+#[test]
+fn audit_can_find_container_exec_past_global_options() {
+    use muzzle::rules::argv_enters_container;
+    for (args, enters) in [
+        (
+            &[
+                "docker",
+                "--config",
+                "/tmp/c",
+                "--host",
+                "h",
+                "--context",
+                "c",
+                "exec",
+                "box",
+                "true",
+            ][..],
+            true,
+        ),
+        (&["docker", "--context", "exec", "ps"][..], false),
+        (
+            &["docker", "--debug", "--tls", "exec", "box", "true"][..],
+            true,
+        ),
+        (&["docker", "compose", "-f", "exec", "ps"][..], false),
+        (
+            &[
+                "docker",
+                "compose",
+                "-f",
+                "config.yml",
+                "exec",
+                "box",
+                "true",
+            ][..],
+            true,
+        ),
+        (
+            &[
+                "podman",
+                "--connection",
+                "test",
+                "container",
+                "exec",
+                "box",
+                "true",
+            ][..],
+            true,
+        ),
+    ] {
+        let words: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        assert_eq!(argv_enters_container(&words), enters, "{args:?}");
+    }
 }
