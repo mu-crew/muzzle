@@ -71,9 +71,9 @@ simple command in it:
 - A pattern word ending in `*` matches by prefix: `npm run test*` matches
   `npm run test:fast`. There is no other glob syntax.
 
-Quoted arguments, heredoc bodies and comments are never command words, so
-`pgrep -f 'contrib/gate'`, `cat contrib/gate` and `echo "cargo test"`
-claim nothing.
+A command rule ignores quoted arguments and comments. `pgrep -f 'contrib/gate'`,
+`cat contrib/gate` and `echo "cargo test"` claim nothing. Commands can match
+inside heredocs that a shell or interpreter runs.
 
 **The escape hatch:** `match = '<regex>'` instead of `command`. It is
 `regex` crate syntax over the whole shell string, with no shell parsing,

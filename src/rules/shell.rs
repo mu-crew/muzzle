@@ -244,7 +244,7 @@ impl Lexer {
                     let start = self.at;
                     self.lifted = false;
                     self.quoted = false;
-                    let w = self.word();
+                    let w = self.word(true);
                     let raw = &self.chars[start..self.at];
                     // `2>file`: digits as written, glued to a redirect, are
                     // its fd; `'0'<f` is an argument.
@@ -279,18 +279,8 @@ impl Lexer {
     fn redirect(&mut self, fd: Option<u32>) {
         let stdin = fd.is_none_or(|n| n == 0);
         if self.peek(0) == Some('<') && self.peek(1) == Some('<') && self.peek(2) != Some('<') {
-            self.at += 2;
-            let strip = self.peek(0) == Some('-');
-            if strip {
-                self.at += 1;
-            }
-            self.blanks();
-            let before = self.at;
-            let delim = self.word();
-            // `<<''` has an empty delimiter that ends at an empty line:
-            // consumed as a word, it still counts.
-            if self.at > before {
-                self.cur.heredocs.push((delim, strip));
+            if let Some(heredoc) = self.heredoc_delimiter() {
+                self.cur.heredocs.push(heredoc);
                 if stdin {
                     self.cur.stdin = Stdin::Heredoc(self.cur.heredocs.len() - 1);
                 }
@@ -300,7 +290,7 @@ impl Lexer {
         if self.peek(0) == Some('<') && self.peek(1) == Some('<') && self.peek(2) == Some('<') {
             self.at += 3;
             self.blanks();
-            let mut w = self.word();
+            let mut w = self.word(true);
             if w.len() > BODY_CAP {
                 let mut end = BODY_CAP;
                 while !w.is_char_boundary(end) {
@@ -322,7 +312,7 @@ impl Lexer {
         }
         self.blanks();
         self.lifted = false;
-        let target = self.word();
+        let target = self.word(true);
         let destination = fd.unwrap_or(u32::from(output));
         if dup {
             // Duplicating fd 0 onto itself leaves its previous input intact.
@@ -342,51 +332,68 @@ impl Lexer {
         }
     }
 
-    /// After a newline, read the bodies of any queued heredocs. Only the
-    /// one that is a command's stdin is kept, up to [`BODY_CAP`].
+    fn heredoc_delimiter(&mut self) -> Option<(String, bool)> {
+        self.at += 2;
+        let strip = self.peek(0) == Some('-');
+        self.at += usize::from(strip);
+        self.blanks();
+        let start = self.at;
+        let quoted = self.quoted;
+        let delim = self.word(false);
+        self.quoted = quoted;
+        // An explicitly empty word ('') is a delimiter too.
+        (self.at > start).then_some((delim, strip))
+    }
+
+    /// After a newline, read queued heredocs in the order they appeared.
     fn read_heredocs(&mut self) {
         for q in std::mem::take(&mut self.queue) {
-            let mut body = String::new();
-            // Once a line doesn't fit, nothing after it is kept: lines
-            // from past the cap would read as if they were adjacent.
-            let mut full = false;
-            loop {
-                let start = self.at;
-                while self.peek(0).is_some_and(|c| c != '\n') {
-                    self.at += 1;
-                }
-                let line: String = self.chars[start..self.at].iter().collect();
-                let at_end = self.peek(0).is_none();
-                self.at = (self.at + 1).min(self.chars.len());
-                let line = if q.strip {
-                    line.trim_start_matches('\t')
-                } else {
-                    &line
-                };
-                if line == q.delim {
-                    break;
-                }
-                if q.owner.is_some() && !full {
-                    if body.len() + line.len() < BODY_CAP {
-                        body.push_str(line);
-                        body.push('\n');
-                    } else {
-                        full = true;
-                    }
-                }
-                if at_end {
-                    break;
-                }
-            }
+            let body = self.read_heredoc(&q.delim, q.strip, q.owner.is_some());
             if let Some(o) = q.owner {
                 self.meta[o].stdin = Some(body);
             }
         }
     }
 
-    /// One word with quotes removed. Command substitutions inside it are
-    /// lexed as commands of their own.
-    fn word(&mut self) -> String {
+    /// Advance through the delimiter line, with optional bounded capture.
+    fn read_heredoc(&mut self, delim: &str, strip: bool, mut capture: bool) -> String {
+        let mut body = String::new();
+        loop {
+            let start = self.at;
+            while self.peek(0).is_some_and(|c| c != '\n') {
+                self.at += 1;
+            }
+            let mut line = &self.chars[start..self.at];
+            let at_end = self.at == self.chars.len();
+            self.at += usize::from(!at_end);
+            if strip {
+                while let Some(('\t', rest)) = line.split_first() {
+                    line = rest;
+                }
+            }
+            if line.iter().copied().eq(delim.chars()) {
+                break;
+            }
+            if capture {
+                let bytes = line.iter().map(|c| c.len_utf8()).sum::<usize>();
+                if body.len() + bytes < BODY_CAP {
+                    body.extend(line);
+                    body.push('\n');
+                } else {
+                    // Keep a contiguous prefix of the body.
+                    capture = false;
+                }
+            }
+            if at_end {
+                break;
+            }
+        }
+        body
+    }
+
+    /// One word with quotes removed. A heredoc delimiter has quote
+    /// removal only, without lifting command substitutions as commands.
+    fn word(&mut self, substitutions: bool) -> String {
         let mut w = String::new();
         while let Some(c) = self.peek(0) {
             match c {
@@ -424,8 +431,10 @@ impl Lexer {
                                 w.push(self.peek(1).unwrap_or_default());
                                 self.at += 2;
                             }
-                            '$' if self.peek(1) == Some('(') => self.dollar_parens(),
-                            '`' => self.backticks(),
+                            '$' if substitutions && self.peek(1) == Some('(') => {
+                                self.dollar_parens()
+                            }
+                            '`' if substitutions => self.backticks(),
                             _ => {
                                 w.push(c);
                                 self.at += 1;
@@ -433,13 +442,13 @@ impl Lexer {
                         }
                     }
                 }
-                '$' if self.peek(1) == Some('(') => self.dollar_parens(),
+                '$' if substitutions && self.peek(1) == Some('(') => self.dollar_parens(),
                 '$' if self.peek(1) == Some('\'') => {
                     self.quoted = true;
                     self.at += 2;
                     w.push_str(&self.ansi_c_word());
                 }
-                '`' => self.backticks(),
+                '`' if substitutions => self.backticks(),
                 _ => {
                     w.push(c);
                     self.at += 1;
@@ -522,44 +531,76 @@ impl Lexer {
     }
 
     fn dollar_parens(&mut self) {
-        if self.peek(2) != Some('(') {
-            self.substitution();
-            return;
+        if self.peek(2) == Some('(') {
+            let start = self.at;
+            let mut embedded = Vec::new();
+            if self.scan_arithmetic(&mut embedded) {
+                self.lifted = true;
+                for (start, end) in embedded {
+                    self.lift_span(start, end);
+                }
+                return;
+            }
+            self.at = start;
         }
-        // Arithmetic itself has no command words, but may execute an
-        // embedded command substitution. Its value is unknown to the lexer.
-        self.lifted = true;
+        self.substitution();
+    }
+
+    /// Find the closing pair before lifting any embedded commands. If the
+    /// opening parenthesis closes alone, this may be a subshell in $(...).
+    fn scan_arithmetic(&mut self, embedded: &mut Vec<(usize, usize)>) -> bool {
         self.at += 3;
-        let mut depth = 2;
+        let mut depth = 1;
+        let mut quote = None;
         while let Some(c) = self.peek(0) {
-            match c {
-                '$' if self.peek(1) == Some('(') && self.peek(2) != Some('(') => {
-                    self.substitution();
+            match (quote, c) {
+                (None | Some('"'), '$')
+                    if self.peek(1) == Some('(') && self.peek(2) != Some('(') =>
+                {
+                    let start = self.at + 2;
+                    embedded.push((start, self.scan_substitution()));
                     continue;
                 }
-                '`' => {
-                    self.backticks();
+                (None | Some('"'), '`') => {
+                    let start = self.at + 1;
+                    embedded.push((start, self.scan_backticks()));
                     continue;
                 }
-                '\\' if self.peek(1).is_some() => self.at += 1,
-                '(' => depth += 1,
-                ')' => depth -= 1,
+                (None, '\'' | '"') => quote = Some(c),
+                (Some(q), _) if q == c => quote = None,
+                (None | Some('"'), '\\') if self.peek(1).is_some() => self.at += 1,
+                (None, '(') => depth += 1,
+                (None, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let paired = self.peek(1) == Some(')');
+                        self.at += 1 + usize::from(paired);
+                        return paired;
+                    }
+                }
                 _ => {}
             }
             self.at += 1;
-            if depth == 0 {
-                break;
-            }
         }
+        false
     }
 
-    /// `$( … )`, matched by depth, skipping quoted parentheses.
     fn substitution(&mut self) {
+        let start = self.at + 2;
+        let end = self.scan_substitution();
+        self.lift_span(start, end);
+    }
+
+    /// Return the index of the matching `)` and advance past it. Heredoc
+    /// data stays in the slice for lexing, but cannot close the substitution.
+    fn scan_substitution(&mut self) -> usize {
         self.at += 2;
-        let start = self.at;
         let mut depth = 1;
         let mut quote = None;
         let mut word_start = true;
+        let mut heredocs = Vec::new();
+        let mut nested = Vec::new();
+        let mut arithmetic = false;
         while let Some(c) = self.peek(0) {
             match (quote, c) {
                 (None, '#') if word_start => {
@@ -572,7 +613,45 @@ impl Lexer {
                     self.at += 2;
                     continue;
                 }
-                // `$'…'`, marked by `$`: only `'` closes it, `\` escapes.
+                (None | Some('"'), '$') if self.peek(1) == Some('(') => {
+                    depth += 1;
+                    nested.push((
+                        depth,
+                        quote.take(),
+                        std::mem::take(&mut heredocs),
+                        arithmetic,
+                    ));
+                    self.at += 2;
+                    // Inside $((...)), << can be an arithmetic shift.
+                    arithmetic = self.peek(0) == Some('(');
+                    word_start = true;
+                    continue;
+                }
+                (None, '<') if self.peek(1) == Some('<') && !arithmetic => {
+                    if self.peek(2) == Some('<') {
+                        self.at += 3;
+                        word_start = true;
+                    } else {
+                        let delimiter = self.heredoc_delimiter();
+                        word_start = delimiter.is_none();
+                        heredocs.extend(delimiter);
+                    }
+                    continue;
+                }
+                (None, '\n') => {
+                    self.at += 1;
+                    for (delim, strip) in heredocs.drain(..) {
+                        self.read_heredoc(&delim, strip, false);
+                    }
+                    word_start = true;
+                    continue;
+                }
+                (None | Some('"'), '`') => {
+                    self.scan_backticks();
+                    word_start = false;
+                    continue;
+                }
+                // $'…' takes backslash escapes and only closes at '.
                 (None, '$') if self.peek(1) == Some('\'') => {
                     quote = Some('$');
                     self.at += 1;
@@ -589,31 +668,50 @@ impl Lexer {
                     if depth == 0 {
                         break;
                     }
+                    if let Some((opening_depth, ..)) = nested.last() {
+                        if depth + 1 == *opening_depth {
+                            let (_, outer_quote, outer_heredocs, outer_arithmetic) =
+                                nested.pop().unwrap();
+                            quote = outer_quote;
+                            heredocs = outer_heredocs;
+                            arithmetic = outer_arithmetic;
+                            self.at += 1;
+                            word_start = false;
+                            continue;
+                        }
+                        if depth == *opening_depth {
+                            arithmetic = false;
+                        }
+                    }
                 }
                 _ => {}
             }
             word_start = quote.is_none() && " \t\n;&|()<>".contains(c);
             self.at += 1;
         }
-        self.at = self.at.min(self.chars.len());
-        let inner: String = self.chars[start..self.at].iter().collect();
-        if self.peek(0) == Some(')') {
-            self.at += 1;
-        }
-        self.lift(&inner, start);
+        let end = self.at.min(self.chars.len());
+        self.at = end + usize::from(self.chars.get(end) == Some(&')'));
+        end
     }
 
     fn backticks(&mut self) {
+        let start = self.at + 1;
+        let end = self.scan_backticks();
+        self.lift_span(start, end);
+    }
+
+    fn scan_backticks(&mut self) -> usize {
         self.at += 1;
-        let start = self.at;
         while self.peek(0).is_some_and(|c| c != '`') {
             self.at += if self.peek(0) == Some('\\') { 2 } else { 1 };
         }
-        self.at = self.at.min(self.chars.len());
-        let inner: String = self.chars[start..self.at].iter().collect();
-        if self.peek(0) == Some('`') {
-            self.at += 1;
-        }
+        let end = self.at.min(self.chars.len());
+        self.at = end + usize::from(self.chars.get(end) == Some(&'`'));
+        end
+    }
+
+    fn lift_span(&mut self, start: usize, end: usize) {
+        let inner: String = self.chars[start..end].iter().collect();
         self.lift(&inner, start);
     }
 
@@ -1236,6 +1334,7 @@ fn tool_enters(words: &[String]) -> bool {
         "distrobox-enter" => return true,
         "docker" => container_options(
             rest,
+            &["exec", "container", "compose"],
             "cHl",
             &[
                 "config",
@@ -1249,6 +1348,7 @@ fn tool_enters(words: &[String]) -> bool {
         ),
         "podman" => container_options(
             rest,
+            &["exec", "container", "compose"],
             "c",
             &[
                 "cgroup-manager",
@@ -1258,6 +1358,7 @@ fn tool_enters(words: &[String]) -> bool {
                 "events-backend",
                 "hooks-dir",
                 "identity",
+                "imagestore",
                 "log-level",
                 "module",
                 "network-cmd-path",
@@ -1275,9 +1376,14 @@ fn tool_enters(words: &[String]) -> bool {
                 "volumepath",
             ],
         ),
-        "docker-compose" | "podman-compose" => compose_options(rest),
-        "toolbox" => container_options(rest, "cdir", &["container", "distro", "image", "release"]),
-        "distrobox" => container_options(rest, "", &[]),
+        "docker-compose" | "podman-compose" => compose_options(rest, &["exec", "run"]),
+        "toolbox" => container_options(
+            rest,
+            &["enter", "run"],
+            "cdir",
+            &["container", "distro", "image", "release"],
+        ),
+        "distrobox" => container_options(rest, &["enter"], "", &[]),
         _ => return false,
     };
     let Some((verb, tail)) = rest.split_first() else {
@@ -1289,22 +1395,25 @@ fn tool_enters(words: &[String]) -> bool {
             true
         }
         ("docker" | "podman", "container") => tail.first().is_some_and(|v| v == "exec"),
-        ("docker" | "podman", "compose") => {
-            compose_options(tail).first().is_some_and(|v| v == "exec")
-        }
+        ("docker" | "podman", "compose") => compose_options(tail, &["exec"])
+            .first()
+            .is_some_and(|v| v == "exec"),
         _ => false,
     }
 }
 
-fn compose_options(words: &[String]) -> &[String] {
+fn compose_options<'a>(words: &'a [String], verbs: &[&str]) -> &'a [String] {
     container_options(
         words,
+        verbs,
         "fp",
         &[
             "ansi",
             "env-file",
             "file",
+            "in-pod",
             "parallel",
+            "podman-path",
             "profile",
             "progress",
             "project-directory",
@@ -1317,24 +1426,33 @@ fn compose_options(words: &[String]) -> &[String] {
 /// they happen to have the same spelling as the verb (D16a).
 fn container_options<'a>(
     mut words: &'a [String],
+    verbs: &[&str],
     short_args: &str,
     long_args: &[&str],
 ) -> &'a [String] {
+    let mut possible_value = false;
     while let Some(word) = words.first() {
         if word == "--" {
             return &words[1..];
         }
-        let takes = if let Some(long) = word.strip_prefix("--") {
-            long_args.contains(&long)
+        let takes_next = if let Some(long) = word.strip_prefix("--") {
+            long_args.contains(&long).then_some(true)
         } else if let Some(short) = word.strip_prefix('-').filter(|s| !s.is_empty()) {
             short
                 .char_indices()
                 .find(|&(_, c)| short_args.contains(c))
-                .is_some_and(|(i, c)| i + c.len_utf8() == short.len())
+                .map(|(i, c)| i + c.len_utf8() == short.len())
+        } else if possible_value && !verbs.contains(&word.as_str()) {
+            // Unknown options may take a value. Prefer an entry verb
+            // when the next word could be either.
+            possible_value = false;
+            words = &words[1..];
+            continue;
         } else {
             break;
         };
-        words = &words[(1 + usize::from(takes)).min(words.len())..];
+        possible_value = takes_next.is_none() && !word.contains('=');
+        words = &words[(1 + usize::from(takes_next == Some(true))).min(words.len())..];
     }
     words
 }

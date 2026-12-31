@@ -45,6 +45,7 @@ jobs:
             node scripts/npm-version.js --check v$version
             cargo build --locked
             npm test --prefix npm/muzzle
+            python3 scripts/test-regressions.py
             npm pack --dry-run ./npm/muzzle
           "
       - name: Check flake formatting

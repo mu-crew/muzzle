@@ -680,6 +680,7 @@ fn matcherless_script_heavy_tunes_the_builtin() {
 #[test]
 fn audit_shell_and_python_input_modes() {
     let e = env(CONFIG);
+    e.write("check.sh", "cargo test\n");
     for cmd in [
         "python3 -- - <<'PY'\nimport subprocess; subprocess.run(['cargo', 'test'])\nPY",
         "python3 -Ic 'import subprocess; subprocess.run([\"cargo\", \"test\"])'",
@@ -692,26 +693,61 @@ fn audit_shell_and_python_input_modes() {
         "cargo \"te\\\nst\"",
         "bash -c $':\\ncargo test'",
         "bash -c $':\\x0acargo test'",
-        "echo $(# a ) and apostrophe '\ncargo test\n)",
+        "echo $(echo foo#x; # a ) and apostrophe '\ncargo test\n)",
         "echo \"$(( $(cargo test) + (1 + 2) ))\"",
         "env - A=1 cargo test",
         "timeout -- 3 cargo test",
+        "bash --rcfile -startup ./check.sh",
     ] {
         assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
     }
     for cmd in [
         "bash -nc 'cargo test'",
-        "bash -s check.sh <<'EOF'\nprintf light\nEOF",
-        "echo $((cargo(test)))",
-        "echo \"$((cargo(test)))\"",
-        "echo $(echo foo#x); true",
         "command -v cargo test",
         "command -pV cargo test",
     ] {
-        e.write("check.sh", "cargo test\n");
         assert_eq!(e.rule(cmd), None, "{cmd:?}");
     }
     assert!(is(e.rule("command -p -- cargo test"), "cargo-test"));
+}
+
+#[test]
+fn command_substitution_skips_heredoc_data_before_matching_its_close() {
+    let e = env(CONFIG);
+    for cmd in [
+        "git commit -m \"$(cat <<'E'\nfix: lexer (#12)\nE\n)\" && cargo test",
+        "gh pr create --body \"$(cat <<'E'\n(see #12)\nE\n)\"; cargo test",
+        "echo \"$(cat 3<<A <<-'B'\n) ' \nA\n\t( \" #\n\tB\n)\"; cargo test",
+        "echo \"$(bash <<'E'\n# )\ncargo test\nE\n)\"",
+        "echo \"$(echo \"$(cat <<'E'\n) ' \" #\nE\n)\")\"; cargo test",
+        "echo \"$(printf '%s' <<<')' )\"; cargo test",
+    ] {
+        assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
+    }
+    let cmd = "echo \"$(cat <<'E'\n)\ncargo test\nE\n)\"";
+    assert_eq!(e.rule(cmd), None, "{cmd:?}");
+}
+
+#[test]
+fn arithmetic_expansion_needs_an_adjacent_closing_pair() {
+    let e = env(CONFIG);
+    for cmd in [
+        "x=$((cargo test) 2>&1)",
+        "x=$((cargo test) || true)",
+        "x=$((cargo test) || (true))",
+        "x=$((1 << 2) + $(cargo test))",
+        "echo \"$(echo $((1 << 2\n)))\"; cargo test",
+    ] {
+        assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
+    }
+}
+
+#[test]
+fn arithmetic_names_are_not_command_heads() {
+    let e = env("[[rule]]\nname = 'counter'\ncommand = 'counter'\n");
+    for cmd in ["echo $((counter + 1))", "echo \"$((counter + 1))\""] {
+        assert_eq!(e.rule(cmd), None, "{cmd:?}");
+    }
 }
 
 #[test]
@@ -772,6 +808,35 @@ fn audit_can_find_container_exec_past_global_options() {
             true,
         ),
         (&["docker", "--context", "exec", "ps"][..], false),
+        (&["docker", "--future-flag", "exec", "box"][..], true),
+        (
+            &["docker", "--future-option", "value", "exec", "box"][..],
+            true,
+        ),
+        (
+            &["docker", "--future-option=value", "ps", "exec"][..],
+            false,
+        ),
+        (
+            &["podman", "--imagestore", "/images", "exec", "box"][..],
+            true,
+        ),
+        (&["podman", "--imagestore", "exec", "ps"][..], false),
+        (
+            &[
+                "podman-compose",
+                "--podman-path",
+                "/bin/podman",
+                "exec",
+                "box",
+            ][..],
+            true,
+        ),
+        (&["podman-compose", "--in-pod", "run", "ps"][..], false),
+        (
+            &["podman", "compose", "--in-pod", "true", "exec", "box"][..],
+            true,
+        ),
         (
             &["docker", "--debug", "--tls", "exec", "box", "true"][..],
             true,
