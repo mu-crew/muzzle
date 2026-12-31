@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
-use super::report::{Times, repo_str, write_report};
+use super::report::{Times, repo_str, write_report_as};
 use super::scope::Sampler;
 use super::{Heartbeat, KILL_GRACE, POLL, TICK, take_signal};
 use crate::cli::RunArgs;
@@ -483,13 +483,11 @@ pub(super) fn run_nested(
     if let Some(path) = &args.report {
         let ran = started.elapsed().as_secs_f64();
         let t = Times {
-            waited_s: 0.0,
             ran_s: ran,
-            admitted_ms: None,
-            released_ms: None,
+            ..Times::default()
         };
         let repo = repo_str(std::env::current_dir().ok().as_deref());
-        if let Err(e) = write_report(
+        if let Err(e) = write_report_as(
             path,
             &t,
             None,
@@ -500,6 +498,7 @@ pub(super) fn run_nested(
             false,
             None,
             false,
+            None,
         ) {
             // As for an admitted run: the command's code stands.
             eprintln!("muzzle: {e:#}");
@@ -512,7 +511,7 @@ pub(super) fn run_nested(
 /// before queueing, so a typo fails at once rather than after the wait, and
 /// so the scope path reports it the same way: systemd-run exits 1 for a
 /// missing program.
-pub(super) fn find_program(name: &str) -> std::io::Result<PathBuf> {
+pub(super) fn find_program(name: &str) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let runnable = |p: &Path| -> std::io::Result<()> {
         let meta = fs::metadata(p)?;
@@ -523,15 +522,14 @@ pub(super) fn find_program(name: &str) -> std::io::Result<PathBuf> {
         }
     };
     if name.contains('/') {
-        let p = PathBuf::from(name);
-        return runnable(&p).map(|()| p);
+        return runnable(Path::new(name));
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut denied = None;
     for dir in std::env::split_paths(&path) {
         let p = dir.join(name);
         match runnable(&p) {
-            Ok(()) => return Ok(p),
+            Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = Some(e),
             Err(_) => {}
         }

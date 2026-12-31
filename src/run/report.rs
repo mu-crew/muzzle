@@ -7,13 +7,15 @@ use anyhow::Context;
 use serde_json::json;
 
 use super::job::{Ending, Job};
-use super::{class_str, now_ms};
+use super::now_ms;
 use crate::admit::{self, Class};
 use crate::cli::RunArgs;
 use crate::repo;
 use crate::state::{Claim, EnforcedReason, Killed, RunRecord};
+use crate::status::class_str;
 
 /// The timing half of a `--report`.
+#[derive(Default)]
 pub(super) struct Times {
     pub(super) waited_s: f64,
     pub(super) ran_s: f64,
@@ -24,24 +26,6 @@ pub(super) struct Times {
     /// `released_ms` is null when a keeper releases later (D16).
     pub(super) admitted_ms: Option<u64>,
     pub(super) released_ms: Option<u64>,
-}
-
-#[allow(clippy::too_many_arguments)] // one flat JSON object, spec §CLI
-pub(super) fn write_report(
-    path: &Path,
-    t: &Times,
-    slots: Option<u32>,
-    class: Option<Class>,
-    rule: Option<&str>,
-    repo: Option<&str>,
-    exit: u8,
-    enforced: bool,
-    reason: Option<EnforcedReason>,
-    kept: bool,
-) -> anyhow::Result<()> {
-    write_report_as(
-        path, t, slots, class, rule, repo, exit, enforced, reason, kept, None,
-    )
 }
 
 /// H4: a `--grace` run's report also says whether it was `promoted`, and
@@ -210,23 +194,10 @@ impl Job<'_> {
         Ok(released)
     }
 
-    /// Spec §Architecture 4.6: `--report`, or the stderr line.
-    pub(super) fn finish(
-        &self,
-        args: &RunArgs,
-        ran_s: f64,
-        released_ms: Option<u64>,
-        ending: &Ending,
-        enforced: bool,
-        kept: bool,
-    ) -> anyhow::Result<()> {
-        self.finish_as(args, ran_s, released_ms, ending, enforced, kept, None)
-    }
-
-    /// [`Job::finish`] for a run that may be a promoted `--grace` run;
+    /// Spec §Architecture 4.6: `--report` or the stderr line.
     /// `grace` then holds when the claim was taken, which is
     /// `admitted_ms` (the holder's `run_start_ms` is the earlier spawn).
-    #[allow(clippy::too_many_arguments)] // `finish`'s, plus the grace flag
+    #[allow(clippy::too_many_arguments)] // normal and promoted runs supply the same report fields
     pub(super) fn finish_as(
         &self,
         args: &RunArgs,

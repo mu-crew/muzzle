@@ -80,7 +80,7 @@ def decode(folder: str, root: str = "/") -> str | None:
                     return found
         return None
 
-    return walk(root, 0) if parts and parts[0] else None
+    return walk(root, 0) if parts[0] else None
 
 
 CWDS: dict[str, str] = {}

@@ -264,10 +264,8 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
         let _ = proc::wait_child(pid);
         if let Some(path) = &args.report {
             let t = Times {
-                waited_s: 0.0,
                 ran_s,
-                admitted_ms: None,
-                released_ms: None,
+                ..Times::default()
             };
             let c = &cx.claim;
             if let Err(e) = write_report_as(

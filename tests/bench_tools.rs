@@ -36,17 +36,15 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-fn bad_fixtures() -> Vec<PathBuf> {
-    let mut v: Vec<_> = fs::read_dir(root().join("tests/fixtures"))
+fn bad_fixture_count() -> usize {
+    fs::read_dir(root().join("tests/fixtures"))
         .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            let n = p.file_name().unwrap().to_string_lossy();
-            n.starts_with("bad-") && n.ends_with(".jsonl")
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("bad-") && name.ends_with(".jsonl")
         })
-        .collect();
-    v.sort();
-    v
+        .count()
 }
 
 #[test]
@@ -113,9 +111,8 @@ fn every_bad_fixture_fails_for_its_reason() {
         ("bad-user-name", "home dir in 'project'"),
         ("bad-window", "'window_s' must be an integer in [1, 604800]"),
     ];
-    let bad = bad_fixtures();
     assert_eq!(
-        bad.len(),
+        bad_fixture_count(),
         reasons.len(),
         "a bad fixture with no expected reason"
     );
@@ -345,10 +342,10 @@ fn from_museum_writes_an_allowlisted_trace_and_a_private_sidecar() {
     assert_eq!(header["calls_kept"], 6);
     assert_eq!(header["calls_dropped"], 1);
 
-    let calls: Vec<(String, String, String, String, bool)> = rows[1..]
+    let calls: Vec<_> = rows[1..]
         .iter()
         .map(|c| {
-            let s = |k: &str| c[k].as_str().unwrap().to_string();
+            let s = |k: &str| c[k].as_str().unwrap();
             (
                 s("rule"),
                 s("role"),
@@ -366,18 +363,6 @@ fn from_museum_writes_an_allowlisted_trace_and_a_private_sidecar() {
         ("unmatched-heavy", "worker", "a4", "p1", false),
         ("light", "worker", "a4", "p1", false),
     ];
-    let want: Vec<_> = want
-        .iter()
-        .map(|(r, o, a, p, b)| {
-            (
-                r.to_string(),
-                o.to_string(),
-                a.to_string(),
-                p.to_string(),
-                *b,
-            )
-        })
-        .collect();
     assert_eq!(calls, want);
     assert_eq!(rows[1]["t"], 28810.0);
     assert_eq!(rows[1]["dur_src"], "durationMs");
@@ -637,18 +622,7 @@ fn pre_commit_rechecks_traces_when_labels_change() {
     .unwrap();
     git(&repo, &["add", "."]);
     assert!(hook(&repo).status.success());
-    git(
-        &repo,
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "t",
-        ],
-    );
+    commit(&repo, "t");
 
     // Dropping `gate` from the list strands the committed trace's label.
     fs::copy(

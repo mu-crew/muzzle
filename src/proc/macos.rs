@@ -51,6 +51,12 @@ fn pidinfo<T>(pid: Pid, flavor: libc::c_int) -> Result<T, i32> {
     Ok(info)
 }
 
+pub(super) fn effective_uid(pid: Pid) -> Option<u32> {
+    pidinfo::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO)
+        .ok()
+        .map(|info| info.pbi_uid)
+}
+
 /// ppid, pgid and status come from `PROC_PIDT_SHORTBSDINFO` and the start
 /// stamp from `PROC_PIDUNIQIDENTIFIERINFO` `p_uniqueid` (64-bit, never reused
 /// within a boot). xnu `bsd/kern/proc_info.c` `proc_pidinfo_internal` exempts

@@ -56,7 +56,7 @@ pub(crate) fn canonical_prefix(p: &Path) -> PathBuf {
         }
         match (cur.parent(), cur.file_name()) {
             (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
+                rest.push(name);
                 cur = parent;
             }
             _ => return p.to_path_buf(),

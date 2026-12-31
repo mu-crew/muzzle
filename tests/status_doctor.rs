@@ -2,11 +2,15 @@
 //! `status --json`, `doctor`; D17a, D33). Each test gets a private `HOME`,
 //! `XDG_STATE_HOME` and `XDG_CONFIG_HOME`.
 
+mod common;
+
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::eventually;
+use muzzle::proc::now_ms;
 use muzzle::state::{Budget, Store};
 use serde_json::Value;
 
@@ -67,6 +71,7 @@ impl Env {
             .env_remove("MU_MANAGED_AGENT")
             .env_remove("MU_AGENT_NAME")
             .env_remove("TMUX_PANE")
+            .env_remove("MUZZLE_QUEUE_TIMEOUT")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
             .env_remove("PI_CODING_AGENT_DIR")
@@ -117,24 +122,6 @@ impl Env {
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(from), to).unwrap();
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
-}
-
-fn eventually(within: Duration, mut f: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if f() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    f()
 }
 
 fn kill_group(child: &mut Child) {

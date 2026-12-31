@@ -69,7 +69,7 @@ pub(crate) fn wrap_in<'a>(
 /// ` --run-timeout T -- bash -c '<command>'`, the end of every rewrite.
 fn push_tail(out: &mut String, command: &str, timeout_s: Option<f64>) {
     if let Some(t) = timeout_s.filter(|t| t.is_finite() && *t > 0.0) {
-        out.push_str(&format!(" --run-timeout {}", fmt_secs(t)));
+        out.push_str(&format!(" --run-timeout {t}"));
     }
     out.push_str(" -- bash -c ");
     out.push_str(&quote(command));
@@ -113,7 +113,7 @@ pub fn wrap_grace(
     let slots = config.grace_max_slots;
     let mut out = format!(
         "muzzle run --grace {} --rule={} --slots {slots}",
-        fmt_secs(secs),
+        secs,
         resolve::UNMATCHED_HEAVY
     );
     push_tail(&mut out, command, timeout_s);
@@ -133,16 +133,8 @@ fn matches<'a>(eff: &'a Effective, command: &str, cwd: &Path) -> Option<resolve:
     eff.matches_in(command, Some(cwd))
 }
 
-/// D16a: `command` (shell text) enters a container (`distrobox enter`,
-/// `podman exec`, `toolbox run`, `docker exec` and their long forms) in
-/// command position. The job then runs in the container's own cgroup, so
-/// muzzle's scope admits it but neither caps nor measures it. See
-/// [`shell`] for what counts as command position.
-pub fn enters_container(command: &str) -> bool {
-    shell::text_enters(command)
-}
-
-/// [`enters_container`] for a `muzzle run` argv: `bash -c '<script>'`
+/// D16a: does the job enter a container outside the muzzle scope?
+/// `bash -c '<script>'`
 /// (what [`wrap`] produces) is read as a script, other argvs word by word,
 /// so an argument that merely contains `podman exec` doesn't count.
 pub fn argv_enters_container(argv: &[String]) -> bool {
@@ -162,16 +154,6 @@ fn quote_word(s: &str) -> String {
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/'));
     if plain { s.to_string() } else { quote(s) }
-}
-
-/// `600` for whole seconds (pi and Claude timeouts), else the shortest
-/// float form.
-fn fmt_secs(t: f64) -> String {
-    if t.fract() == 0.0 && t < 1e15 {
-        format!("{}", t as u64)
-    } else {
-        format!("{t}")
-    }
 }
 
 fn cwd_or_current(cwd: &Option<PathBuf>) -> PathBuf {
@@ -290,13 +272,8 @@ pub fn wrap_main(args: &WrapArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Exit code for a hook that can't answer. Not 2: Claude Code, Codex and
-/// cursor-agent all read exit 2 as "block this tool call", and a broken
-/// muzzle must never block every Bash call. 1 is a non-blocking hook error
-/// in all three, so the call runs unwrapped and the user sees the notice.
-/// Nothing goes to stdout then: cursor-agent blocks a permission hook's
-/// call when stdout is not JSON, but treats empty stdout as a failed hook
-/// (cursor-agent 2026.10.22's hook executor).
+/// A hook error leaves the call unwrapped, with no stdout. Exit 2 would
+/// block the tool call in Claude Code and Codex.
 const HOOK_FAILED: u8 = 1;
 
 pub fn hook_main(args: &HookArgs) -> anyhow::Result<ExitCode> {
@@ -528,7 +505,7 @@ mod tests {
             "cat <<EOF\nbody\nEOF\npodman exec c make",
             "cd x\\\n && distrobox enter x -- make",
         ] {
-            assert!(enters_container(cmd), "{cmd:?}");
+            assert!(shell::text_enters(cmd), "{cmd:?}");
         }
         for cmd in [
             "grep 'podman exec' log",
@@ -553,7 +530,7 @@ mod tests {
             "podman compose up",
             "printf '%s\\n' \"$(echo 'podman exec')\"",
         ] {
-            assert!(!enters_container(cmd), "{cmd:?}");
+            assert!(!shell::text_enters(cmd), "{cmd:?}");
         }
     }
 

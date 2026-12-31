@@ -93,7 +93,7 @@ struct Analysis {
 /// config never pays for it.
 pub struct Heads<'a> {
     text: &'a str,
-    cwd: Option<PathBuf>,
+    cwd: Option<&'a Path>,
     analysis: OnceCell<Analysis>,
 }
 
@@ -104,17 +104,16 @@ impl<'a> Heads<'a> {
 
     /// H2: with a `cwd`, local script files the text runs are read and
     /// their commands count too.
-    pub fn new_in(text: &'a str, cwd: Option<&Path>) -> Self {
+    pub fn new_in(text: &'a str, cwd: Option<&'a Path>) -> Self {
         Heads {
             text,
-            cwd: cwd.map(Path::to_path_buf),
+            cwd,
             analysis: OnceCell::new(),
         }
     }
 
     fn get(&self) -> &Analysis {
-        self.analysis
-            .get_or_init(|| analyse(self.text, self.cwd.clone()))
+        self.analysis.get_or_init(|| analyse(self.text, self.cwd))
     }
 }
 
@@ -132,7 +131,7 @@ pub fn command_heads(text: &str) -> Vec<Vec<String>> {
     analyse(text, None).heads
 }
 
-fn analyse(text: &str, cwd: Option<PathBuf>) -> Analysis {
+fn analyse(text: &str, cwd: Option<&Path>) -> Analysis {
     let mut w = Walk {
         out: Vec::new(),
         insp: Vec::new(),
@@ -140,7 +139,7 @@ fn analyse(text: &str, cwd: Option<PathBuf>) -> Analysis {
         inspected: false,
         read_files: cwd.is_some(),
         locals: Rc::new(Locals {
-            cwd: Some(cwd.unwrap_or_default()),
+            cwd: Some(cwd.map(Path::to_path_buf).unwrap_or_default()),
             vars: HashMap::new(),
         }),
         written: HashMap::new(),
@@ -164,11 +163,14 @@ pub fn head_matches(head: &[String], pattern: &[String]) -> bool {
     let (Some(word), Some(prog)) = (head.first(), pattern.first()) else {
         return false;
     };
-    let named = word_matches(word, prog)
+    program_matches(word, prog) && subcommands_match(&head[1..], pattern)
+}
+
+fn program_matches(word: &str, program: &str) -> bool {
+    word_matches(word, program)
         || word
             .match_indices('/')
-            .any(|(i, _)| word_matches(&word[i + 1..], prog));
-    named && subcommands_match(&head[1..], pattern)
+            .any(|(i, _)| word_matches(&word[i + 1..], program))
 }
 
 /// R5: the hook's exact form. The program word is the pattern's program
@@ -606,7 +608,8 @@ impl Walk {
                     break Mode::Code(args.get(i + 1));
                 }
                 (Lang::Node, _) if a.starts_with("--eval=") || a.starts_with("--print=") => {
-                    break Mode::Glued(a.split_once('=').map_or("", |(_, c)| c).to_string());
+                    let (_, code) = a.split_once('=').expect("prefix includes '='");
+                    break Mode::Glued(code.to_string());
                 }
                 (Lang::Node, "-r" | "--require" | "--import" | "--loader" | "--input-type") => {
                     i += 2
@@ -837,10 +840,7 @@ fn window_matches(toks: &[&str], pat: &[String]) -> bool {
     // Fixed: a pattern of more than 3 words never matches a body.
     let window = 3;
     toks.iter().enumerate().any(|(i, t)| {
-        let named = word_matches(t, prog)
-            || t.match_indices('/')
-                .any(|(j, _)| word_matches(&t[j + 1..], prog));
-        if !named {
+        if !program_matches(t, prog) {
             return false;
         }
         let end = (i + window).min(toks.len());

@@ -2,13 +2,14 @@
 //! them drain. Real processes, each test in a private `XDG_STATE_HOME` and
 //! `XDG_CONFIG_HOME` with a stored budget of 4 slots (D17a).
 
+mod common;
+
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use muzzle::state::{Budget, State, Store};
-use serde_json::Value;
+use muzzle::state::{State, Store};
 
 const BUDGET: u32 = 4;
 
@@ -36,16 +37,7 @@ impl Env {
             "orphan_idle_s = 0\norphan_ttl = 0\n",
         )
         .unwrap();
-        env.store()
-            .update(now_ms(), |s| {
-                s.budget = Some(Budget {
-                    budget: BUDGET,
-                    cores: BUDGET + 2,
-                    ram_per_slot: 64 << 20,
-                });
-                Ok(())
-            })
-            .unwrap();
+        common::seed_budget(&env.store(), BUDGET, 64 << 20);
         env
     }
 
@@ -64,29 +56,11 @@ impl Env {
             .unwrap()
     }
 
-    fn runs(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.path("state/muzzle/runs.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
     /// `muzzle run --slots SLOTS -- JOB…` leading its own group (D16).
     fn run(&self, slots: u32, job: &[&str]) -> Run {
-        let child = Command::new(env!("CARGO_BIN_EXE_muzzle"))
+        let child = common::muzzle_command(&self.path("state"), &self.path("config"), &self.units)
             .args(["run", "--slots", &slots.to_string(), "--"])
             .args(job)
-            .env("XDG_STATE_HOME", self.path("state"))
-            .env("XDG_CONFIG_HOME", self.path("config"))
-            .env("MUZZLE_UNIT_PREFIX", &self.units)
-            .env_remove("MUZZLE_HOLD")
-            .env_remove("MUZZLE_CLASS")
-            .env_remove("MU_MANAGED_AGENT")
-            .env_remove("MU_AGENT_NAME")
-            .env_remove("MUZZLE_QUEUE_TIMEOUT")
-            .env_remove("TMUX_PANE")
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0)
@@ -128,13 +102,6 @@ impl Env {
         }
         n
     }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64
 }
 
 fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -247,7 +214,7 @@ fn an_orphaned_claim_is_recorded_sampled_and_reaped() {
     }
     let s = env.state();
     assert!(s.holders.is_empty() && s.waiters.is_empty(), "{s:?}");
-    let runs = env.runs();
+    let runs = common::runs(&env.path("state"));
     assert_eq!(runs.len(), 11, "{runs:?}");
     assert_eq!(
         runs.iter().filter(|r| r["killed"] == "holder").count(),
@@ -321,7 +288,7 @@ fn fifty_waiters_drain_with_no_stuck_slots() {
     let s = env.state();
     assert!(s.holders.is_empty() && s.waiters.is_empty(), "{s:?}");
     // One line per run that held slots: the hog's, pruned, and 40 clean.
-    let runs = env.runs();
+    let runs = common::runs(&env.path("state"));
     let clean = runs.iter().filter(|r| r["exit"] == 0).count();
     let pruned = runs.iter().filter(|r| r["killed"] == "holder").count();
     assert_eq!((runs.len(), clean, pruned), (N - 9, N - 10, 1), "{runs:?}");

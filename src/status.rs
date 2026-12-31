@@ -10,14 +10,15 @@
 
 use std::collections::HashSet;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
 use crate::admit::{self, Class, Liveness};
 use crate::cli::StatusArgs;
+pub(crate) use crate::proc::now_ms;
 use crate::proc::{self, Pid};
 use crate::rules::config::{DEFAULT_OVERCOMMIT, DEFAULT_RESERVE, budget_for};
+use crate::run::ProcLive;
 use crate::runlog::{self, RuleKey, Typical};
 use crate::state::{Budget, EnforcedReason, State, Store};
 
@@ -73,7 +74,7 @@ pub struct HolderView {
     pub procs: Vec<GroupProc>,
 }
 
-/// G3: a holder's standing. `kept` is a `--keep` claim whose muzzle exited;
+/// G3: a holder's standing. `kept` is a claim handed to a keeper (D16);
 /// `dead-muzzle` is a claim held only by its group or scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -143,23 +144,6 @@ pub fn holder_keys(state: &State) -> HashSet<RuleKey> {
         .iter()
         .filter_map(|h| Some((h.claim.repo.clone()?, h.claim.rule.clone()?)))
         .collect()
-}
-
-/// `admit`'s liveness from `/proc` or libproc. Same rule as `run`'s: an
-/// unreadable process table keeps the claim.
-pub(crate) struct ProcLive;
-
-impl Liveness for ProcLive {
-    fn alive(&self, pid: u32, start: u64) -> bool {
-        // Unreadable (a sandboxed caller) keeps the entry, as for the group.
-        proc::is_alive_or_unreadable(pid as Pid, start)
-    }
-    fn group_alive(&self, pgid: u32) -> bool {
-        proc::group_members(pgid as Pid).map_or(true, |m| !m.is_empty())
-    }
-    fn scope_alive(&self, unit: &str, probe: Option<&crate::state::ScopeProbe>) -> bool {
-        crate::run::scope_populated(unit, probe)
-    }
 }
 
 /// The status of `state` at `now_ms`. The budget is the stored one (D17a)
@@ -285,7 +269,7 @@ impl Status {
     }
 }
 
-fn class_str(c: Class) -> &'static str {
+pub(crate) fn class_str(c: Class) -> &'static str {
     match c {
         Class::High => "high",
         Class::Normal => "normal",
@@ -379,12 +363,6 @@ pub(crate) fn reading(reserve: u32, overcommit: f64) -> anyhow::Result<Budget> {
     })
 }
 
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 pub fn main(args: &StatusArgs) -> anyhow::Result<ExitCode> {
     // A broken config must not hide the queue: fall back to the default
     // reserve, say so, and still report what state.json holds.
@@ -469,25 +447,8 @@ mod tests {
             start: 1,
             pgid,
             run_start_ms: 1_000,
-            waited_s: 0.0,
             enforced: true,
-            kept: false,
-            enforced_reason: None,
-            scope: None,
-            probe: None,
-            admit_load1: None,
-            admit_held: None,
-            seen_ms: None,
-            orphan_since_ms: None,
-            orphan_active_ms: None,
-            orphan_sample_ms: None,
-            orphan_procs: None,
-            grace: false,
-            job_procs: Vec::new(),
-            muzzle: None,
-            boot: None,
-            unit: None,
-            claim: claim(slots, Class::High, agent),
+            ..Holder::fixture(claim(slots, Class::High, agent))
         }
     }
 

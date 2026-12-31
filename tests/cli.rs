@@ -50,17 +50,20 @@ fn bad_usage_exits_2() {
 /// AGENTS.md, State directories: no test runs muzzle against the real
 /// `~/.local/state/muzzle`. A coarse guard, per file and not per spawn: a
 /// test file that spawns the binary sets `XDG_STATE_HOME` somewhere, even
-/// for a command that touches no state today. Spawns go through per-file
-/// helpers (`under()` in run.rs), so counting sites can't check each one;
-/// a new spawn in a file that already passes needs its own review.
+/// for a command that touches no state today. Include the shared builder
+/// in this check because it supplies the binary and environment to several
+/// suites.
 #[test]
 fn every_test_file_that_spawns_muzzle_sets_xdg_state_home() {
     // Built so this file's own source does not satisfy the check.
     let needle = concat!(".env(", "\"XDG_STATE_HOME\"");
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut bare = Vec::new();
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
+    let files = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .chain([dir.join("common/mod.rs")]);
+    for path in files {
         if path.extension().is_none_or(|e| e != "rs") {
             continue;
         }

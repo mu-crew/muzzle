@@ -69,6 +69,11 @@ pub fn start_time(pid: Pid) -> Option<StartTime> {
     imp::stat(pid).map(|s| s.start)
 }
 
+/// A process's effective UID. Unreadable credentials cannot prove ownership.
+pub(crate) fn effective_uid(pid: Pid) -> Option<u32> {
+    imp::effective_uid(pid)
+}
+
 /// The process group of a live process.
 pub fn pgid(pid: Pid) -> Option<Pid> {
     imp::stat(pid).map(|s| s.pgid)
@@ -351,6 +356,13 @@ pub fn wait_child(pid: Pid) -> io::Result<(ExitStatus, Rusage)> {
     Ok((ExitStatus::from_raw(status), rusage(&ru)))
 }
 
+/// The current Unix time in milliseconds, or zero before the epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Whether a systemd user manager can be reached (D15, §Systemd scope on
 /// Linux). Probed once per process with `systemctl --user
 /// is-system-running`, then cached. Always false on macOS.
@@ -537,16 +549,12 @@ mod tests {
                 .unwrap()
                 .contains(&(std::process::id() as Pid))
         );
-        assert_eq!(pgid_of_checked(grandchild), pgid);
+        assert_eq!(super::pgid(grandchild), Some(pgid));
 
         kill(-pgid, libc::SIGKILL);
         child.wait().unwrap();
         // The grandchild is reparented and reaped by init or a subreaper.
         assert!(eventually(|| group_members(pgid).unwrap().is_empty()));
-    }
-
-    fn pgid_of_checked(pid: Pid) -> Pid {
-        pgid(pid).expect("live process has a pgid")
     }
 
     #[test]
@@ -729,13 +737,10 @@ mod tests {
         assert!(wait_child(1).is_err());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn systemd_probe_is_cached() {
-        let first = systemd_user_reachable();
-        assert_eq!(systemd_user_reachable(), first);
-        if cfg!(target_os = "macos") {
-            assert!(!first);
-        }
+    fn systemd_user_manager_is_unavailable() {
+        assert!(!systemd_user_reachable());
     }
 
     #[test]

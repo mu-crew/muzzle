@@ -31,20 +31,17 @@ pub(super) fn scope_loaded(name: &str) -> bool {
 }
 
 pub(super) fn stop_unit(name: &str) {
-    let _ = Command::new("systemctl")
-        .args(["--user", "stop"])
-        .arg(name)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    unit_action("stop", name);
 }
 
-/// Drop a scope's `failed` state; failed units stay loaded until reset.
-/// Harmless on a unit that is gone or never existed.
+/// Failed scopes stay loaded until reset. Resetting an absent scope is harmless.
 pub(super) fn reset_failed(name: &str) {
+    unit_action("reset-failed", name);
+}
+
+fn unit_action(verb: &str, name: &str) {
     let _ = Command::new("systemctl")
-        .args(["--user", "reset-failed"])
-        .arg(name)
+        .args(["--user", verb, name])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .status();

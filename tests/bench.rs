@@ -196,7 +196,6 @@ fn none_mode_starts_everything_at_once_with_role_caps() {
     assert!(out.join("summary.md").exists());
 }
 
-/// A one-call trace, written into `dir`.
 fn one_call(dir: &Path, rule: &str, role: &str, dur_s: f64) -> PathBuf {
     let trace = dir.join("one.jsonl");
     std::fs::write(
@@ -450,7 +449,14 @@ fn probe_appends_one_line_per_sample() {
         f,
     ];
     assert!(muzzle(dir.path(), &args).status.success());
-    assert!(muzzle(dir.path(), &args[..6]).status.success()); // to stdout
+    let stdout = muzzle(dir.path(), &args[..6]);
+    assert!(stdout.status.success(), "{stdout:?}");
+    let samples: Vec<Value> = std::str::from_utf8(&stdout.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(samples.len(), 2, "{stdout:?}");
     let o = muzzle(
         dir.path(),
         &["bench", "probe", "--samples", "1", "--out", f],

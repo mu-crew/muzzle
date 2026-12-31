@@ -221,7 +221,7 @@ impl Plan {
                 (BenchMode::None, Some(_)) => role_cap(&call.role),
                 (BenchMode::None, None) => {
                     synthetic_threads(call, self.mode, self.rule_slots(call))
-                        .unwrap_or_else(|| role_cap(&call.role))
+                        .expect("synthetic replay without muzzle has a thread count")
                 }
             },
             start,

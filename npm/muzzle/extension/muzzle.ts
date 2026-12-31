@@ -265,7 +265,6 @@ export function parseMuzzleStatus(raw: string): QueueStatus | null {
   }
 }
 
-/** Footer status bar text when the queue is non-empty, or undefined when empty. */
 export function formatQueueStatus(s: QueueStatus | null): string | undefined {
   if (!s || s.waiting <= 0) return undefined;
   if (s.budget > 0) {
@@ -276,18 +275,7 @@ export function formatQueueStatus(s: QueueStatus | null): string | undefined {
 }
 
 function queryStatus(bin: string): Promise<QueueStatus | null> {
-  return new Promise((resolve) => {
-    try {
-      execFile(bin, ["status", "--json"], { timeout: STATUS_QUERY_TIMEOUT_MS }, (err, stdout) => {
-        if (err) return resolve(null);
-        resolve(parseMuzzleStatus(stdout));
-      });
-    } catch {
-      // Synchronous spawn errors (e.g. EBADEXEC/EBADARCH/ENOEXEC) must never
-      // reject out of the background timer and crash pi.
-      resolve(null);
-    }
-  });
+  return execJson(bin, ["status", "--json"], STATUS_QUERY_TIMEOUT_MS, false, parseMuzzleStatus);
 }
 
 export interface DoctorReport {
@@ -309,7 +297,6 @@ export interface TuneReport {
   };
   rules?: Array<{
     rule?: string | null;
-    clean?: number;
     oom?: number;
     slots?: number | null;
     suggest?: { slots?: number | null; tag?: string | null } | null;
@@ -412,26 +399,25 @@ export function evaluateReportAdvice(report: TuneReport | null): string | null {
   return null;
 }
 
-/**
- * Pure heuristic: decide whether `doctor --json` + `report --since 7d --json`
- * warrant a re-config or re-tune banner. Returns one concise line or null.
- */
-export function evaluateAdvice(doctor: DoctorReport | null, report: TuneReport | null): string | null {
-  return evaluateDoctorAdvice(doctor) ?? evaluateReportAdvice(report);
-}
-
-function execJson<T>(bin: string, args: string[], timeout: number, allowNonZero = false): Promise<T | null> {
+function execJson<T>(
+  bin: string,
+  args: string[],
+  timeout: number,
+  allowNonZero = false,
+  decode: (stdout: string) => T | null = JSON.parse,
+): Promise<T | null> {
   return new Promise((resolve) => {
     try {
       execFile(bin, args, { timeout }, (err, stdout) => {
         if (err && (!allowNonZero || !stdout)) return resolve(null);
         try {
-          resolve(JSON.parse(stdout) as T);
+          resolve(decode(stdout));
         } catch {
           resolve(null);
         }
       });
     } catch {
+      // A synchronous spawn error must not reject from a background timer.
       resolve(null);
     }
   });
@@ -682,9 +668,8 @@ export function createExtension(deps: Deps = {}) {
       stopQueuePoll();
       if (!ctx.hasUI) return;
       statusUI = ctx.ui;
-      // Wait one poll interval before the first tick so sibling extensions
-      // (including async session_start handlers before mule) settle first.
-      scheduleQueuePoll(queueGen, deps.queuePollMs ?? Math.min(500, QUEUE_POLL_MS));
+      // Delay the first tick so sibling extensions finish session_start.
+      scheduleQueuePoll(queueGen, deps.queuePollMs ?? 500);
       if (adviseDelayMs >= 0) {
         const gen = queueGen;
         adviseTimer = setTimeout(() => {

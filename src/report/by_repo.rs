@@ -265,6 +265,7 @@ enabled = false
     fn rule_filter_and_period_apply() {
         let runs = fixture();
         let rows = rows(&runs, Period::default(), Some("gate"), HOST, &config());
+        assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|r| r.row.rule.as_deref() == Some("gate")));
         let late = Period {
             since: Some(T0 + 4.0 * 3600.0),
@@ -283,19 +284,7 @@ enabled = false
         assert!(text.contains("(no rule)\t(none)\t"), "{text}");
         assert!(text.contains(NOT_HERE), "{text}");
         assert!(text.contains(UNMATCHED_HINT), "{text}");
-        // Every row has as many columns as the header (L2 added one).
-        let lines: Vec<&str> = text
-            .lines()
-            .skip_while(|l| !l.starts_with("rule\t"))
-            .collect();
-        let tabs = |l: &str| l.matches('\t').count();
-        assert!(
-            lines[1..]
-                .iter()
-                .take_while(|l| !l.is_empty())
-                .all(|l| tabs(l) == tabs(lines[0])),
-            "{text}"
-        );
+        super::super::render::assert_rule_table_width(&text);
 
         let v: Value = serde_json::from_str(&render(&None, &rows, true)).unwrap();
         let rule = |repo: Value| {

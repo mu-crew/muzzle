@@ -10,15 +10,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 
-use crate::cli::{BenchBurnArgs, BenchProbeArgs, BenchRunArgs};
+use crate::cli::BenchProbeArgs;
 
-pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
-    replay::run_main(args)
-}
-
-pub fn burn_main(args: &BenchBurnArgs) -> anyhow::Result<ExitCode> {
-    replay::burn_main(args)
-}
+pub use replay::{burn_main, run_main};
 
 /// `bench probe`: `--samples` bursts (default 1, so cron runs one per
 /// tick), `--interval` seconds apart (default 60), one JSON line each,

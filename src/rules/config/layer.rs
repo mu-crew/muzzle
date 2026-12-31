@@ -78,7 +78,7 @@ struct RawRule {
     pattern: Option<String>,
     command: Option<RawCommand>,
     slots: Option<u32>,
-    class: Option<RawClass>,
+    class: Option<Class>,
     enabled: Option<bool>,
 }
 
@@ -88,13 +88,6 @@ struct RawRule {
 enum RawCommand {
     One(String),
     Many(Vec<String>),
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RawClass {
-    High,
-    Normal,
 }
 
 /// Checks a `match`: by compiling it, or its syntax alone.
@@ -230,10 +223,7 @@ pub(super) fn parse_layer(text: &str, path: &Path, compile: Compile) -> Result<L
                     match_from: matcher.as_ref().map(|_| path.to_path_buf()),
                     matcher,
                     slots: r.slots,
-                    class: r.class.map(|c| match c {
-                        RawClass::High => Class::High,
-                        RawClass::Normal => Class::Normal,
-                    }),
+                    class: r.class,
                     enabled: r.enabled,
                     file: path.to_path_buf(),
                     slots_from: r.slots.map(|_| path.to_path_buf()),

@@ -31,7 +31,7 @@ fn cargo(rest: &[String], subs: usize) -> bool {
         .iter()
         .position(|w| !w.starts_with(['-', '+']))
         .unwrap_or(rest.len());
-    if !rest[..at].iter().all(|w| cargo_global(w)) {
+    if !rest[..at].iter().all(cargo_global) {
         return false;
     }
     // A bare `cargo` (or only global options) prints help.
@@ -61,14 +61,14 @@ fn cargo(rest: &[String], subs: usize) -> bool {
 
 /// Before the subcommand. `+toolchain` only as a name: rustup takes
 /// anything with a `/` as a path (`+/tmp/tc` runs `/tmp/tc/bin/cargo`).
-fn cargo_global(w: &str) -> bool {
+fn cargo_global(w: &String) -> bool {
     if let Some(tc) = w.strip_prefix('+') {
         return !tc.is_empty()
             && tc
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
     }
-    GLOBAL.check(std::slice::from_ref(&w.to_string()))
+    GLOBAL.check(std::slice::from_ref(w))
 }
 
 /// npm hands every word after the script name to the script, where its
@@ -236,15 +236,17 @@ fn nothing(words: &[String]) -> bool {
     words.is_empty()
 }
 
+const GLOBAL_OPTS: &[Opt] = &[
+    Opt("locked", None, None),
+    Opt("frozen", None, None),
+    Opt("offline", None, None),
+    Opt("quiet", Some('q'), None),
+    Opt("verbose", Some('v'), None),
+    Opt("color", None, Some(color)),
+];
+
 const GLOBAL: Spec = Spec {
-    opts: &[&[
-        Opt("locked", None, None),
-        Opt("frozen", None, None),
-        Opt("offline", None, None),
-        Opt("quiet", Some('q'), None),
-        Opt("verbose", Some('v'), None),
-        Opt("color", None, Some(color)),
-    ]],
+    opts: &[GLOBAL_OPTS],
     positional: none,
     after_dashes: nothing,
 };
@@ -275,17 +277,11 @@ const COMMON: &[Opt] = &[
     Opt("jobs", Some('j'), Some(number)),
     Opt("keep-going", None, None),
     Opt("target", None, Some(triple)),
-    Opt("locked", None, None),
-    Opt("frozen", None, None),
-    Opt("offline", None, None),
-    Opt("quiet", Some('q'), None),
-    Opt("verbose", Some('v'), None),
-    Opt("color", None, Some(color)),
     Opt("message-format", None, Some(format)),
 ];
 
 const BUILD: Spec = Spec {
-    opts: &[COMMON],
+    opts: &[GLOBAL_OPTS, COMMON],
     positional: none,
     after_dashes: nothing,
 };
@@ -294,6 +290,7 @@ const BUILD: Spec = Spec {
 /// the test binaries, so only libtest's own options and filters pass.
 const TEST: Spec = Spec {
     opts: &[
+        GLOBAL_OPTS,
         COMMON,
         &[
             Opt("no-run", None, None),
@@ -311,6 +308,7 @@ const TEST: Spec = Spec {
 /// scripts or binaries from elsewhere and are not listed.
 const NEXTEST: Spec = Spec {
     opts: &[
+        GLOBAL_OPTS,
         COMMON,
         &[
             Opt("no-fail-fast", None, None),
@@ -326,7 +324,7 @@ const NEXTEST: Spec = Spec {
 };
 
 const CLIPPY: Spec = Spec {
-    opts: &[COMMON, &[Opt("no-deps", None, None)]],
+    opts: &[GLOBAL_OPTS, COMMON, &[Opt("no-deps", None, None)]],
     positional: none,
     after_dashes: lint_levels,
 };

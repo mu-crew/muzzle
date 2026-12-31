@@ -16,7 +16,6 @@ use crate::cli::RunArgs;
 use crate::proc::{self, Pid, StartTime};
 use crate::state::{Budget, EnforcedReason, Holder, Killed, ProcId, ScopeProbe, Store, hold_token};
 
-/// One admitted run, from spawn to release.
 pub(super) struct Job<'a> {
     pub(super) store: &'a Store,
     pub(super) ticket: u64,
@@ -254,7 +253,7 @@ impl Job<'_> {
         // The job ran and its slots are settled, so its code stands: a
         // `--report` that can't be written is muzzle's error, said on stderr,
         // not the command's (spec §Exit codes, 2026-10-30 note).
-        if let Err(e) = self.finish(args, ran_s, released_ms, &ending, enforced, kept) {
+        if let Err(e) = self.finish_as(args, ran_s, released_ms, &ending, enforced, kept, None) {
             eprintln!("muzzle: {e:#}");
         }
         Ok(ending.code)

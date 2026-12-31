@@ -121,44 +121,12 @@ fn record(h: Holder, now_ms: u64, budget: Option<u32>) -> RunRecord {
     }
 }
 
-/// The effective uid of `pid`, from the process credentials. `None` when
-/// unreadable: the caller fails closed. (Not `/proc/PID` ownership, which the
-/// kernel presents as root for non-dumpable processes, and not `kill(pid, 0)`,
-/// which root passes for every uid.)
-fn euid_of(pid: proc::Pid) -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        // "Uid:\treal\teffective\tsaved\tfs"
-        let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
-        line.split_whitespace().nth(1)?.parse().ok()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // PROC_PIDTBSDINFO is EPERM for another euid unless we are root,
-        // which is the fail-closed answer for a foreign process anyway.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: the buffer is `size` bytes.
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
-                size,
-            )
-        };
-        (n == size).then_some(info.pbi_uid)
-    }
-}
-
 /// Whether `(pid, start)` is ours to signal: its effective uid is ours, read
 /// between two start-stamp reads so the uid belongs to the sampled process.
 fn mine(pid: proc::Pid, start: proc::StartTime) -> bool {
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
-    proc::is_alive(pid, start) && euid_of(pid) == Some(me) && proc::is_alive(pid, start)
+    proc::is_alive(pid, start) && proc::effective_uid(pid) == Some(me) && proc::is_alive(pid, start)
 }
 
 /// Whether the listing `now` of group `pgid` is the claim's own, and not of
@@ -584,24 +552,8 @@ mod tests {
             pgid,
             run_start_ms: 1000,
             waited_s: 0.5,
-            enforced: false,
             kept,
-            enforced_reason: None,
-            scope: None,
-            probe: None,
-            admit_load1: None,
-            admit_held: None,
-            seen_ms: None,
-            orphan_since_ms: None,
-            orphan_active_ms: None,
-            orphan_sample_ms: None,
-            orphan_procs: None,
-            grace: false,
-            job_procs: Vec::new(),
-            muzzle: None,
-            boot: None,
-            unit: None,
-            claim: Claim {
+            ..Holder::fixture(Claim {
                 slots: 2,
                 class: Class::Normal,
                 agent: Some(agent.into()),
@@ -610,7 +562,7 @@ mod tests {
                 repo: None,
                 cfg: None,
                 pane: None,
-            },
+            })
         }
     }
 
@@ -710,10 +662,10 @@ mod tests {
     fn euid_is_the_process_credential() {
         let me = std::process::id() as proc::Pid;
         // SAFETY: geteuid has no preconditions.
-        assert_eq!(euid_of(me), Some(unsafe { libc::geteuid() }));
+        assert_eq!(proc::effective_uid(me), Some(unsafe { libc::geteuid() }));
         assert!(mine(me, proc::start_time(me).unwrap()));
         // Unreadable credentials fail closed.
-        assert_eq!(euid_of(4_000_000), None);
+        assert_eq!(proc::effective_uid(4_000_000), None);
         assert!(!mine(4_000_000, 1));
         // A stale start stamp is not ours either.
         assert!(!mine(me, proc::start_time(me).unwrap() + 1));

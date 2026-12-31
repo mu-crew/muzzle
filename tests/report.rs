@@ -7,6 +7,16 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 
+fn run_report(state: &Path, config: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_muzzle"))
+        .arg("report")
+        .args(args)
+        .env("XDG_STATE_HOME", state)
+        .env("XDG_CONFIG_HOME", config)
+        .output()
+        .unwrap()
+}
+
 /// Runs `muzzle report ARGS` over `tests/fixtures/runs/basic.jsonl`. The
 /// state.json budget fixes memory per slot at 2 GiB, so the result doesn't
 /// depend on the test machine. It is stamped now: report ignores a budget
@@ -40,13 +50,7 @@ fn report_in(home: &TempDir, config: Option<&str>, ram_per_slot: u64, args: &[&s
         ),
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_muzzle"))
-        .arg("report")
-        .args(args)
-        .env("XDG_STATE_HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .output()
-        .unwrap()
+    run_report(home.path(), home.path(), args)
 }
 
 fn json(args: &[&str]) -> Value {
@@ -143,12 +147,7 @@ fn text_has_the_hint_line_and_bad_dates_exit_2() {
 #[test]
 fn missing_log_is_an_empty_report() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_muzzle"))
-        .args(["report", "--json"])
-        .env("XDG_STATE_HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .output()
-        .unwrap();
+    let out = run_report(home.path(), home.path(), &["--json"]);
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["machine"].is_null());
@@ -187,15 +186,7 @@ fn since_skips_archives_outside_the_period() {
     gz.finish().unwrap();
     std::fs::write(dir.join("runs-2026-09.jsonl.gz"), "not gzip").unwrap();
     std::fs::write(dir.join("runs.jsonl"), format!("{first}\n{rest}")).unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_muzzle"))
-            .arg("report")
-            .args(args)
-            .env("XDG_STATE_HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| run_report(home.path(), home.path(), args);
     let out = run(&["--json", "--since", "2026-11-01", "--until", "2026-11-01"]);
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -211,6 +202,43 @@ fn since_skips_archives_outside_the_period() {
     );
 }
 
+#[test]
+fn historical_report_includes_a_holder_pruned_in_a_later_month() {
+    use muzzle::{runlog, state::RunRecord};
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("muzzle");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut record: RunRecord = serde_json::from_str(
+        include_str!("fixtures/runs/basic.jsonl")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    let ms = |end: &str| end.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+    let november = "2026-11-15T10:00:00Z";
+    record.end = november.into();
+    runlog::append(&dir, &[record.clone()], ms(november)).unwrap();
+    record.end = "2026-10-15T10:00:00Z".into();
+    record.ran_s = 1800.0;
+    record.killed = Some(muzzle::state::Killed::Holder);
+    runlog::append(&dir, &[record.clone()], ms(november)).unwrap();
+    let december = "2026-12-01T10:00:00Z";
+    record.end = december.into();
+    runlog::append(&dir, &[record], ms(december)).unwrap();
+    assert!(dir.join("runs-2026-10.jsonl.gz").exists());
+    assert!(dir.join("runs-2026-11.jsonl.gz").exists());
+    let out = run_report(
+        home.path(),
+        home.path(),
+        &["--json", "--since", "2026-10-15", "--until", "2026-10-15"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["machine"]["held_slot_s"], 10800.0, "{v}");
+}
+
 /// rv020r_dedupe_drops_runs: identical lines in one file (a loop of fast
 /// runs ending in the same second) all count.
 #[test]
@@ -224,12 +252,7 @@ fn identical_runs_in_one_file_all_count() {
     .unwrap();
     let first = basic.lines().next().unwrap();
     std::fs::write(dir.join("runs.jsonl"), format!("{first}\n").repeat(200)).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_muzzle"))
-        .args(["report", "--json"])
-        .env("XDG_STATE_HOME", home.path())
-        .env("XDG_CONFIG_HOME", home.path())
-        .output()
-        .unwrap();
+    let out = run_report(home.path(), home.path(), &["--json"]);
     assert!(out.status.success(), "{out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rule(&v, "gate")["runs"], 200, "{v}");
@@ -273,15 +296,7 @@ fn by_repo_rows_carry_the_current_config_per_repo() {
         }
     }
     std::fs::write(state.join("muzzle/runs.jsonl"), log).unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_muzzle"))
-            .arg("report")
-            .args(args)
-            .env("XDG_STATE_HOME", &state)
-            .env("XDG_CONFIG_HOME", &conf)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| run_report(&state, &conf, args);
 
     let out = run(&["--by", "repo"]);
     assert!(out.status.success(), "{out:?}");
