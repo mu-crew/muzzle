@@ -174,6 +174,11 @@ struct Queued {
     owner: Option<usize>,
 }
 
+enum ArithmeticEnd {
+    Parens(usize),
+    Brackets(usize),
+}
+
 impl Lexer {
     fn peek(&self, off: usize) -> Option<char> {
         self.chars.get(self.at + off).copied()
@@ -223,6 +228,9 @@ impl Lexer {
                 '&' if self.peek(1) == Some('>') => {
                     self.at += 1;
                     self.redirect(None);
+                }
+                '(' if self.peek(1) == Some('(') && self.lift_arithmetic(2, ')') => {
+                    self.end_command();
                 }
                 ';' | '&' | '|' | '(' | ')' => {
                     self.at += 1;
@@ -348,7 +356,7 @@ impl Lexer {
     /// After a newline, read queued heredocs in the order they appeared.
     fn read_heredocs(&mut self) {
         for q in std::mem::take(&mut self.queue) {
-            let body = self.read_heredoc(&q.delim, q.strip, q.owner.is_some());
+            let (body, _) = self.read_heredoc(&q.delim, q.strip, q.owner.is_some(), false);
             if let Some(o) = q.owner {
                 self.meta[o].stdin = Some(body);
             }
@@ -356,23 +364,39 @@ impl Lexer {
     }
 
     /// Advance through the delimiter line, with optional bounded capture.
-    fn read_heredoc(&mut self, delim: &str, strip: bool, mut capture: bool) -> String {
+    /// The last heredoc in a substitution can share a line with its close.
+    fn read_heredoc(
+        &mut self,
+        delim: &str,
+        strip: bool,
+        mut capture: bool,
+        substitution_close: bool,
+    ) -> (String, bool) {
         let mut body = String::new();
         loop {
             let start = self.at;
             while self.peek(0).is_some_and(|c| c != '\n') {
                 self.at += 1;
             }
-            let mut line = &self.chars[start..self.at];
-            let at_end = self.at == self.chars.len();
+            let end = self.at;
+            let mut line = &self.chars[start..end];
+            let at_end = end == self.chars.len();
             self.at += usize::from(!at_end);
             if strip {
                 while let Some(('\t', rest)) = line.split_first() {
                     line = rest;
                 }
             }
-            if line.iter().copied().eq(delim.chars()) {
-                break;
+            let mut suffix = line.iter();
+            if delim.chars().all(|c| suffix.next() == Some(&c)) {
+                match suffix.as_slice() {
+                    [] => return (body, true),
+                    [')', ..] if substitution_close => {
+                        self.at = end - suffix.len();
+                        return (body, true);
+                    }
+                    _ => {}
+                }
             }
             if capture {
                 let bytes = line.iter().map(|c| c.len_utf8()).sum::<usize>();
@@ -385,10 +409,9 @@ impl Lexer {
                 }
             }
             if at_end {
-                break;
+                return (body, false);
             }
         }
-        body
     }
 
     /// One word with quotes removed. A heredoc delimiter has quote
@@ -434,6 +457,9 @@ impl Lexer {
                             '$' if substitutions && self.peek(1) == Some('(') => {
                                 self.dollar_parens()
                             }
+                            '$' if substitutions
+                                && self.peek(1) == Some('[')
+                                && self.lift_arithmetic(2, ']') => {}
                             '`' if substitutions => self.backticks(),
                             _ => {
                                 w.push(c);
@@ -443,6 +469,9 @@ impl Lexer {
                     }
                 }
                 '$' if substitutions && self.peek(1) == Some('(') => self.dollar_parens(),
+                '$' if substitutions
+                    && self.peek(1) == Some('[')
+                    && self.lift_arithmetic(2, ']') => {}
                 '$' if self.peek(1) == Some('\'') => {
                     self.quoted = true;
                     self.at += 2;
@@ -531,27 +560,20 @@ impl Lexer {
     }
 
     fn dollar_parens(&mut self) {
-        if self.peek(2) == Some('(') {
-            let start = self.at;
-            let mut embedded = Vec::new();
-            if self.scan_arithmetic(&mut embedded) {
-                self.lifted = true;
-                for (start, end) in embedded {
-                    self.lift_span(start, end);
-                }
-                return;
-            }
-            self.at = start;
+        if self.peek(2) != Some('(') || !self.lift_arithmetic(3, ')') {
+            self.substitution();
         }
-        self.substitution();
     }
 
-    /// Find the closing pair before lifting any embedded commands. If the
-    /// opening parenthesis closes alone, this may be a subshell in $(...).
-    fn scan_arithmetic(&mut self, embedded: &mut Vec<(usize, usize)>) -> bool {
-        self.at += 3;
+    /// Require a complete arithmetic expression before lifting embedded
+    /// commands. A lone ')' may close a subshell in $(...).
+    fn lift_arithmetic(&mut self, opening_len: usize, close: char) -> bool {
+        let start = self.at;
+        self.at += opening_len;
+        let mut embedded = Vec::new();
         let mut depth = 1;
         let mut quote = None;
+        let open = if close == ')' { '(' } else { '[' };
         while let Some(c) = self.peek(0) {
             match (quote, c) {
                 (None | Some('"'), '$')
@@ -569,19 +591,26 @@ impl Lexer {
                 (None, '\'' | '"') => quote = Some(c),
                 (Some(q), _) if q == c => quote = None,
                 (None | Some('"'), '\\') if self.peek(1).is_some() => self.at += 1,
-                (None, '(') => depth += 1,
-                (None, ')') => {
+                (None, c) if c == open => depth += 1,
+                (None, c) if c == close => {
                     depth -= 1;
                     if depth == 0 {
-                        let paired = self.peek(1) == Some(')');
-                        self.at += 1 + usize::from(paired);
-                        return paired;
+                        if close == ')' && self.peek(1) != Some(')') {
+                            break;
+                        }
+                        self.at += 1 + usize::from(close == ')');
+                        self.lifted = true;
+                        for (start, end) in embedded {
+                            self.lift_span(start, end);
+                        }
+                        return true;
                     }
                 }
                 _ => {}
             }
             self.at += 1;
         }
+        self.at = start;
         false
     }
 
@@ -600,7 +629,7 @@ impl Lexer {
         let mut word_start = true;
         let mut heredocs = Vec::new();
         let mut nested = Vec::new();
-        let mut arithmetic = false;
+        let mut arithmetic = None;
         while let Some(c) = self.peek(0) {
             match (quote, c) {
                 (None, '#') if word_start => {
@@ -623,11 +652,25 @@ impl Lexer {
                     ));
                     self.at += 2;
                     // Inside $((...)), << can be an arithmetic shift.
-                    arithmetic = self.peek(0) == Some('(');
+                    arithmetic =
+                        (self.peek(0) == Some('(')).then_some(ArithmeticEnd::Parens(depth));
                     word_start = true;
                     continue;
                 }
-                (None, '<') if self.peek(1) == Some('<') && !arithmetic => {
+                (None, '$') if self.peek(1) == Some('[') && arithmetic.is_none() => {
+                    self.at += 1;
+                    arithmetic = Some(ArithmeticEnd::Brackets(1));
+                }
+                (None, '[' | ']') => {
+                    if let Some(ArithmeticEnd::Brackets(level)) = arithmetic {
+                        arithmetic = match c {
+                            '[' => Some(ArithmeticEnd::Brackets(level + 1)),
+                            ']' if level == 1 => None,
+                            _ => Some(ArithmeticEnd::Brackets(level - 1)),
+                        };
+                    }
+                }
+                (None, '<') if self.peek(1) == Some('<') && arithmetic.is_none() => {
                     if self.peek(2) == Some('<') {
                         self.at += 3;
                         word_start = true;
@@ -640,8 +683,17 @@ impl Lexer {
                 }
                 (None, '\n') => {
                     self.at += 1;
-                    for (delim, strip) in heredocs.drain(..) {
-                        self.read_heredoc(&delim, strip, false);
+                    let mut pending = heredocs.drain(..).peekable();
+                    while let Some((delim, strip)) = pending.next() {
+                        let start = self.at;
+                        let (_, found) =
+                            self.read_heredoc(&delim, strip, false, pending.peek().is_none());
+                        if !found {
+                            // Keep looking for the substitution's close when a
+                            // queued redirect has no matching delimiter.
+                            self.at = start;
+                            break;
+                        }
                     }
                     word_start = true;
                     continue;
@@ -662,26 +714,31 @@ impl Lexer {
                 (None, '\'' | '"') => quote = Some(c),
                 (Some(q), _) if q == c => quote = None,
                 (None, '\\') | (Some('"'), '\\') => self.at += 1,
-                (None, '(') => depth += 1,
+                (None, '(') => {
+                    depth += 1;
+                    if word_start && self.peek(1) == Some('(') && arithmetic.is_none() {
+                        arithmetic = Some(ArithmeticEnd::Parens(depth));
+                    }
+                }
                 (None, ')') => {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
-                    if let Some((opening_depth, ..)) = nested.last() {
-                        if depth + 1 == *opening_depth {
-                            let (_, outer_quote, outer_heredocs, outer_arithmetic) =
-                                nested.pop().unwrap();
-                            quote = outer_quote;
-                            heredocs = outer_heredocs;
-                            arithmetic = outer_arithmetic;
-                            self.at += 1;
-                            word_start = false;
-                            continue;
-                        }
-                        if depth == *opening_depth {
-                            arithmetic = false;
-                        }
+                    if let Some((opening_depth, ..)) = nested.last()
+                        && depth + 1 == *opening_depth
+                    {
+                        let (_, outer_quote, outer_heredocs, outer_arithmetic) =
+                            nested.pop().unwrap();
+                        quote = outer_quote;
+                        heredocs = outer_heredocs;
+                        arithmetic = outer_arithmetic;
+                        self.at += 1;
+                        word_start = false;
+                        continue;
+                    }
+                    if matches!(arithmetic, Some(ArithmeticEnd::Parens(end)) if end == depth) {
+                        arithmetic = None;
                     }
                 }
                 _ => {}

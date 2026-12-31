@@ -721,11 +721,36 @@ fn command_substitution_skips_heredoc_data_before_matching_its_close() {
         "echo \"$(bash <<'E'\n# )\ncargo test\nE\n)\"",
         "echo \"$(echo \"$(cat <<'E'\n) ' \" #\nE\n)\")\"; cargo test",
         "echo \"$(printf '%s' <<<')' )\"; cargo test",
+        "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF)\" && cargo test",
+        "echo \"$(cat <<-'EOF'\nfix: x\n\tEOF)\"; cargo test",
+        "echo \"$(cat <<'EOF'\n)\"; cargo test",
     ] {
         assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
     }
     let cmd = "echo \"$(cat <<'E'\n)\ncargo test\nE\n)\"";
     assert_eq!(e.rule(cmd), None, "{cmd:?}");
+}
+
+#[test]
+fn command_substitution_preserves_hashes_in_words() {
+    let e = env(CONFIG);
+    let cmd = "echo $(echo foo#x); cargo test";
+    assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
+}
+
+#[test]
+fn command_substitution_does_not_queue_arithmetic_shifts_as_heredocs() {
+    let e = env(CONFIG);
+    for cmd in [
+        // The later heredoc data would match a mistakenly queued delimiter.
+        "echo \"$( ((i<<=1))\n)\"; cargo test; cat <<'EOF'\n=1\nEOF",
+        "echo \"$( (( n = 1 << 2 ))\ncargo test\n)\"",
+        "echo \"$(for ((i=1; i<2; i<<=1)); do :; done\n)\"; cargo test",
+        "echo \"$(echo $[1 << 2]\n)\"; cargo test; cat <<'EOF'\n2]\nEOF",
+        "echo \"$(echo $[a[0] << 2]\ncargo test\n)\"",
+    ] {
+        assert!(is(e.rule(cmd), "cargo-test"), "{cmd:?}");
+    }
 }
 
 #[test]
