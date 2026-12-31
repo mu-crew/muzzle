@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::bail;
 
-use super::job::{Ending, Job};
+use super::job::{Ending, Job, copy_evidence};
 use super::report::Measured;
 use super::scope::{Sampler, mb, scope_figures, scope_outcome};
 use super::spawn::{Launches, Target};
@@ -17,7 +17,8 @@ impl Job<'_> {
     /// D16 keeper: fork a detached process that takes over the holder entry
     /// and releases it once the job's group is empty. Returns in the parent
     /// once the keeper owns the entry, so the caller gets the top command's
-    /// status at once.
+    /// status at once. `self.holder.job_procs` is what the group is known by
+    /// from here on (G4).
     pub(super) fn hand_off(
         &self,
         target: Target,
@@ -114,9 +115,10 @@ impl Job<'_> {
             h.pid = kpid;
             h.start = kstart;
             h.kept = true;
-            // G4: the group is still the one muzzle just supervised, so its
-            // members can vouch for it once the keeper is gone.
-            h.job_procs = target.identify();
+            // G4: listed by muzzle before it reaped the top command. Never
+            // by the keeper: muzzle may be gone by now, the group empty and
+            // its number another's.
+            copy_evidence(h, &self.holder);
             // G1: the orphan clock starts at the handoff.
             h.orphan_since_ms = Some(now_ms());
             Ok(Some(Vec::new()))

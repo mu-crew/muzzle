@@ -229,27 +229,38 @@ muzzle drop --force <TICKET>...   # allow dropping a healthy live holder
     process group.
   - *(2026-12-31)* Signal only a group proven to be the claim's: a pgid
     can be reused once its group empties, but not before, so one member
-    known to be the job's proves the whole group. Any of these does:
-    - a recorded process is in it with its recorded start: the muzzle, the
-      top command (`job_procs`, written at spawn or `--grace` promotion) or
-      a member at the keeper handoff (`job_procs` again);
-    - a live keeper holds the claim and a member was born before it;
-    - a member descends from the claim's live muzzle;
-    - a member's `MUZZLE_HOLD` is the claim's, ticket, pid and start. After
-      a handoff the holder's added `muzzle` field says which pid and start.
+    known to be the job's, still there after the listing, proves the whole
+    group. Two things make a member known:
+    - it is recorded, by pid and start: the muzzle, the top command
+      (`job_procs`, written at spawn or `--grace` promotion), or a survivor
+      at the keeper handoff (`job_procs` again). muzzle lists the survivors
+      before it reaps the top command, whose zombie keeps the pgid from
+      being reused, and the keeper only stores that list;
+    - it runs in the claim's systemd scope (`unit`), whose name carries the
+      muzzle's pid and start (the holder's `muzzle` after a handoff) and the
+      ticket.
 
-    A leader whose start contradicts the record, or that is younger than
-    the live keeper, is a reuse and overrides all of them. Otherwise refuse
-    (exit 125) and change nothing. Holders from before the two added fields
-    have the keeper and `MUZZLE_HOLD` evidence. macOS withholds the
-    environment of Apple's own binaries, so there a dead muzzle's old
-    holder is refused when its job runs nothing else.
+    Both count only in the boot they were recorded in (`boot`: Linux
+    `boot_id`, macOS `kern.bootsessionuuid`, which unlike `kern.boottime`
+    doesn't move with the clock). A leader whose start contradicts the
+    record is a reuse and overrides them. Otherwise refuse (exit 125) and
+    change nothing. Not evidence: that a member is older than the keeper
+    (stamps tie, and an old process can join a new group), and its
+    `MUZZLE_HOLD` (anyone can set it). So a holder an older muzzle wrote,
+    without these fields, is always refused; drop it without `--kill`.
   - Release the state lock before signalling. Send `SIGTERM` to each
     verified `(pid, start)` (checking `proc::alive(pid, start)`), wait up
     to 5 s polling every 100 ms until all exit, then send `SIGKILL` only
     to those still matching `(pid, start)`.
   - Remove the holder from `state.json` *after* `--kill` finishes (so
     new jobs don't start while the old one is still shutting down).
+  - *(2026-12-31)* Follow the group, not the first listing: list it again
+    every 20 ms through the grace and the SIGKILL. A new member beside a
+    known one is the job's (a worker forked it in its SIGTERM handler): it
+    gets the rest of the grace, then the SIGKILL, which goes to the whole
+    group at once. The holder is removed only when the group is empty. One
+    that isn't within 2 s of the SIGKILL, or whose members nothing known
+    vouches for any more, keeps its claim, and drop exits 125.
   - If `pgid == None` (admitted, not yet spawned): refuse `--kill`
     (nothing to signal yet). In `src/run/job.rs` `spawn_recorded`, check
     that `s.holder_mut(self.ticket)` still exists *before* `cmd.spawn()`
@@ -258,6 +269,11 @@ muzzle drop --force <TICKET>...   # allow dropping a healthy live holder
   - For D16a container scopes (`h.scope.is_some()`): if systemd user
     manager is reachable, call `stop_unit`; otherwise drop the slot claim
     and warn on stderr that the container workload could not be stopped.
+    *(2026-12-31)* Any run in a scope is ended through it, once verified as
+    above: `systemctl stop`, and SIGKILL to the scope after the grace. For a
+    container run the scope must be empty before the claim goes. If it can't
+    be stopped the claim stays (exit 125), since the job still uses the
+    slots; drop it without `--kill` to give them up.
 - **No double-logging on foreground `--force` drop (`src/run/report.rs`):**
   - `release()` appends a run record only when `s.remove(self.ticket)`
     returns `true` (if the ticket was already dropped/pruned, its

@@ -4,6 +4,8 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
+
 use super::report::Measured;
 use super::scope::{
     Sampler, cpu_weight, mb, scope_dir, scope_outcome, systemd_run_expands_env, unit_name,
@@ -60,6 +62,7 @@ impl Job<'_> {
         let reason = container.then_some(EnforcedReason::Container);
         let unit = unit_name(self.me, self.my_start, self.ticket);
         let scope = (scoped && container).then(|| format!("{unit}.scope"));
+        self.holder.unit = scoped.then(|| format!("{unit}.scope"));
         let mut cmd = if scoped {
             let mut c = Command::new("systemd-run");
             c.args(["--user", "--scope", "--quiet"]);
@@ -159,7 +162,7 @@ impl Job<'_> {
         // L1: a container run's processes aren't in the group, and its count
         // is dropped (D16a), so don't scan for it.
         let mut launches = Launches::new(pid);
-        let (status, ru) = supervise(
+        let status = supervise(
             pid,
             target,
             &mut deadline,
@@ -196,11 +199,24 @@ impl Job<'_> {
         // all end the top command and leave conmon and the job running in
         // the scope (rv_cg_graceful_stop_frees_container). Hand off rather
         // than release, so a leaked build still holds its slots.
-        let kept = (!deadline.fired() && !target.others().is_empty()) || self.scope_busy();
-        let mut released_ms = None;
-        if kept {
-            self.hand_off(target, sampler, launches, unit, started, &ending)?;
+        //
+        // G4: the top command isn't reaped yet, so its group's number can't
+        // be reused, and whoever is in the group now is the job's. The
+        // keeper gets that list; it could not tell by itself. For a scope
+        // alone there is nobody to list, and the zombie has to go first: it
+        // still reads as a process in the scope.
+        let group_left = !deadline.fired() && !target.others().is_empty();
+        let ru = if group_left {
+            self.holder.job_procs = target.identify();
+            None
         } else {
+            let (_, ru) = proc::wait_child(pid).context("reaping the command")?;
+            self.holder.job_procs.clear();
+            (!self.scope_busy()).then_some(ru)
+        };
+        let kept = ru.is_none();
+        let mut released_ms = None;
+        if let Some(ru) = ru {
             let mut cpu_s = ru.cpu_s;
             let mut peak = ru.max_rss_bytes;
             if let Some(s) = &sampler {
@@ -229,6 +245,11 @@ impl Job<'_> {
                 procs: Some(launches.count),
             };
             released_ms = Some(self.release(ran_s, &ending, m, false)?);
+        } else {
+            self.hand_off(target, sampler, launches, unit, started, &ending)?;
+            if group_left {
+                let _ = proc::wait_child(pid);
+            }
         }
         // The job ran and its slots are settled, so its code stands: a
         // `--report` that can't be written is muzzle's error, said on stderr,
@@ -277,9 +298,10 @@ impl Job<'_> {
             };
             let pgid = if self.leader { self.me } else { c.id() };
             self.holder.job_procs = proc::identify(c.id() as Pid).into_iter().collect();
+            self.holder.boot = proc::boot_id();
             spawned = Some(Ok(c));
             if let Some(h) = s.holder_mut(self.ticket) {
-                h.job_procs = self.holder.job_procs.clone();
+                copy_evidence(h, &self.holder);
                 apply_spawned(h, pgid, enforced, reason, scope, probe);
             }
             Ok(())
@@ -332,7 +354,7 @@ impl Job<'_> {
         if let Err(e) = self.store.update(now_ms(), |s| {
             if let Some(h) = s.holder_mut(self.ticket) {
                 apply(h);
-                h.job_procs = self.holder.job_procs.clone();
+                copy_evidence(h, &self.holder);
             }
             Ok(())
         }) {
@@ -349,6 +371,13 @@ impl Job<'_> {
             .as_deref()
             .is_some_and(|u| scope_populated(u, self.holder.probe.as_ref()))
     }
+}
+
+/// G4: what `muzzle drop --kill` recognises the job by.
+pub(super) fn copy_evidence(h: &mut Holder, from: &Holder) {
+    h.job_procs = from.job_procs.clone();
+    h.boot = from.boot.clone();
+    h.unit = from.unit.clone();
 }
 
 fn apply_spawned(

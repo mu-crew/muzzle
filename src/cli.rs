@@ -274,7 +274,8 @@ pub struct BenchRunArgs {
     #[arg(long, value_name = "WINDOW")]
     pub window: Option<String>,
     /// Where the results go; default a new directory here. One that already
-    /// has other files under the names bench writes is refused.
+    /// has other files under the names bench writes, or is in use by another
+    /// bench run, is refused.
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// Tier 2's rule commands; default `bench/real.toml`.

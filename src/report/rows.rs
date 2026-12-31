@@ -44,7 +44,7 @@ pub struct Row {
     pub runs: usize,
     pub clean: usize,
     pub oom: usize,
-    /// The slots of the latest run: the setting now in force.
+    /// The slots of the latest admitted run: the setting now in force.
     pub slots: u32,
     pub wait_s: Option<P5090>,
     pub run_s: Option<P5090>,
@@ -66,7 +66,14 @@ pub fn row(rule: Option<String>, runs: &[&Run], host: Host) -> Row {
         .filter(|r| r.rec.killed == Some(Killed::Oom))
         .collect();
     let latest = runs.last().expect("a row has runs");
-    let slots = latest.rec.slots;
+    // A refused run (G2, exit 76) held nothing, and may have asked for more
+    // than the rule's setting. With only refusals theirs is all there is.
+    let slots = runs
+        .iter()
+        .rfind(|r| r.rec.killed != Some(Killed::SelfOverlap))
+        .unwrap_or(latest)
+        .rec
+        .slots;
     // D17a: under `slots =` the next run's budget is that value, so it
     // beats the budget the latest run recorded (an older slots value).
     let budget = host
@@ -518,6 +525,28 @@ mod tests {
         let (slots, tag, evidence) = slots_tag(&r.suggest);
         assert_eq!((slots, tag), (6, Tag::Experiment));
         assert_eq!(evidence, "saturated at 4: cores p50 3.8 over 5 clean runs");
+    }
+
+    /// A refusal (G2) after five saturated runs at 2 slots, asking for 4: the
+    /// rule still runs at 2, and the experiment is judged and raised there.
+    #[test]
+    fn a_refused_run_does_not_set_the_current_slots() {
+        let mut refused = run(T0 + 1e6, 0.0);
+        refused.rec.slots = 4;
+        refused.rec.exit = Some(i32::from(crate::exit::SELF_OVERLAP));
+        refused.rec.killed = Some(Killed::SelfOverlap);
+        refused.rec.cpu_s = None;
+        let mut runs = with_cores(T0, 2, &[1.9; 5]);
+        runs.push(refused.clone());
+        let r = one_row(&runs);
+        assert_eq!((r.runs, r.clean, r.slots), (6, 5, 2));
+        let (slots, tag, evidence) = slots_tag(&r.suggest);
+        assert_eq!((slots, tag), (4, Tag::Experiment), "{evidence}");
+        // An admitted run at 4 does set it.
+        runs.extend(with_cores(T0 + 2e6, 4, &[1.0]));
+        assert_eq!(one_row(&runs).slots, 4);
+        // Nothing but refusals: the slots they asked for.
+        assert_eq!(one_row(&[refused]).slots, 4);
     }
 
     #[test]

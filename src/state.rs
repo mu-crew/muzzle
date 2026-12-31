@@ -165,19 +165,28 @@ pub struct Holder {
     /// `muzzle run` (D17).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grace: bool,
-    /// G4: processes known to be the job's, recorded while the muzzle that
-    /// spawned it could vouch for the group: the top command at spawn, the
-    /// surviving members at a keeper handoff. One of them still in `pgid`
-    /// proves the group is this claim's and not a reuse of its number.
+    /// G4: processes known to be the job's, recorded while its group's
+    /// number could not have been reused: the top command at spawn, the
+    /// surviving members at a keeper handoff, before the top command was
+    /// reaped. One of them still in `pgid` proves the group is this claim's.
     /// Unlike `orphan_procs`, which any waiter samples by bare pgid.
     /// Added field: empty in a state file an older muzzle wrote.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_procs: Vec<ProcId>,
     /// G4: the muzzle that spawned the job, set when a keeper takes over
-    /// `pid` and `start`: the job's `MUZZLE_HOLD` still names it. Added
-    /// field, as `job_procs`.
+    /// `pid` and `start`: the scope's name still carries it. Added field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muzzle: Option<ProcId>,
+    /// G4: the boot ([`crate::proc::boot_id`]) `job_procs`, `muzzle` and
+    /// `unit` were recorded in. In another boot the same pid and start can
+    /// be any process, so without a match they are no evidence. Added field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<String>,
+    /// G4: the scope the job was started in, for every run that has one, so
+    /// `muzzle drop --kill` can end the job through it. `scope` is set only
+    /// for a container run, where it also keeps the claim held. Added field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Capped to the budget at admission (D8).
     #[serde(flatten)]
     pub claim: Claim,
@@ -1247,6 +1256,8 @@ mod tests {
             grace: false,
             job_procs: Vec::new(),
             muzzle: None,
+            boot: None,
+            unit: None,
             claim: Claim {
                 slots: 1,
                 class: Class::Normal,
@@ -1298,6 +1309,8 @@ mod tests {
             grace: false,
             job_procs: Vec::new(),
             muzzle: None,
+            boot: None,
+            unit: None,
             claim: claim(1),
         });
         // Omitted when false, so an older muzzle's file is unchanged.

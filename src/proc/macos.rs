@@ -165,18 +165,24 @@ pub(super) fn comm(pid: Pid) -> Option<String> {
     Some(c.to_string_lossy().into_owned())
 }
 
-/// The NUL-separated environment `pid` was exec'd with, from
-/// `KERN_PROCARGS2`.
-pub(super) fn environ(pid: Pid) -> Option<Vec<u8>> {
-    let argmax: libc::c_int = sysctl(c"kern.argmax").ok()?;
-    let mut buf = vec![0u8; usize::try_from(argmax).ok()?];
+/// `kern.bootsessionuuid`, fixed for a boot. `kern.boottime` moves whenever
+/// the wall clock is stepped, so it is only the fallback for a sandbox that
+/// denies the first.
+pub(super) fn boot_id() -> Option<String> {
+    boot_session().or_else(|| {
+        let t: Timeval = sysctl(c"kern.boottime").ok()?;
+        Some(format!("{}.{:06}", t.sec, t.usec))
+    })
+}
+
+fn boot_session() -> Option<String> {
+    // 36 characters and a NUL.
+    let mut buf = [0u8; 64];
     let mut len = buf.len();
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     // SAFETY: `buf` is `len` bytes; no new value is written.
     let r = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
             buf.as_mut_ptr().cast(),
             &mut len,
             std::ptr::null_mut(),
@@ -186,32 +192,19 @@ pub(super) fn environ(pid: Pid) -> Option<Vec<u8>> {
     if r != 0 {
         return None;
     }
-    buf.truncate(len);
-    procargs_env(&buf).map(<[u8]>::to_vec)
+    let id = CStr::from_bytes_until_nul(&buf).ok()?.to_str().ok()?;
+    (!id.is_empty()).then(|| id.to_string())
 }
 
-/// The environment part of a `KERN_PROCARGS2` buffer: argc, the exec path,
-/// NUL padding, argc arguments, the environment, an empty string, then the
-/// kernel's own `apple` strings. Arguments are skipped by count, so one that
-/// looks like `NAME=value` is never taken for the environment.
-fn procargs_env(buf: &[u8]) -> Option<&[u8]> {
-    let (argc, rest) = buf.split_first_chunk::<4>()?;
-    let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
-    let after_nul = |s: &[u8]| s.iter().position(|&b| b == 0).map(|i| i + 1);
-    let mut rest = &rest[after_nul(rest)?..];
-    rest = &rest[rest.iter().position(|&b| b != 0)?..];
-    for _ in 0..argc {
-        rest = &rest[after_nul(rest)?..];
-    }
-    let end = if rest.first() == Some(&0) {
-        0
-    } else {
-        rest.windows(2)
-            .position(|w| w == [0, 0])
-            .unwrap_or(rest.len())
-    };
-    Some(&rest[..end])
+/// `struct timeval`; libc's has no `Default`, which [`sysctl`] needs.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Timeval {
+    sec: libc::time_t,
+    usec: libc::suseconds_t,
 }
+
+const _: () = assert!(mem::size_of::<Timeval>() == mem::size_of::<libc::timeval>());
 
 /// No subreapers on macOS: an orphan goes to launchd.
 pub(super) fn adopt_orphans() {}
@@ -304,26 +297,14 @@ pub(super) fn cgroup_has_process(_leaf: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::procargs_env;
-
-    fn buf(argc: i32, rest: &[u8]) -> Vec<u8> {
-        [&argc.to_ne_bytes()[..], rest].concat()
-    }
+    use super::*;
 
     #[test]
-    fn procargs_env_is_only_the_environment() {
-        let env = |argc, rest: &[u8]| procargs_env(&buf(argc, rest)).map(<[u8]>::to_vec);
-        // An argument that looks like a variable, and an empty one, are
-        // arguments; what follows the empty string is the kernel's.
-        assert_eq!(
-            env(3, b"/bin/x\0\0\0x\0H=arg\0\0A=1\0H=env\0\0apple=1\0").unwrap(),
-            b"A=1\0H=env"
-        );
-        // Withheld, as for Apple's binaries, or empty.
-        assert_eq!(env(1, b"/bin/x\0\0x\0\0apple=1\0").unwrap(), b"");
-        assert_eq!(env(1, b"/bin/x\0\0x\0").unwrap(), b"");
-        // Truncated: fewer arguments than argc says.
-        assert_eq!(env(9, b"/bin/x\0\0x\0H=arg\0"), None);
-        assert_eq!(procargs_env(b"\0"), None);
+    fn the_boot_session_is_readable_and_stable() {
+        let id = boot_session().expect("kern.bootsessionuuid");
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(boot_id(), Some(id));
+        let t: Timeval = sysctl(c"kern.boottime").unwrap();
+        assert!(t.sec > 0);
     }
 }

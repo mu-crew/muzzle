@@ -107,7 +107,8 @@ muzzle bench run bench/traces/2026-10-21.jsonl --mode muzzle --tier synthetic --
 - A run replaces the results of an earlier one in the same `--out`, which it
   knows by the `.muzzle-bench` file there. Without that file, a directory that
   already has a `state`, `reports`, `runs.jsonl`, `probe-repo`, `result.json`
-  or `summary.md` is refused (exit 2) and left alone.
+  or `summary.md` is refused (exit 2) and left alone. So is one where any of
+  these names is a symlink, and one that another bench run is still using.
 
 ## The probe
 

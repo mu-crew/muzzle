@@ -44,9 +44,8 @@ pub type Pid = libc::pid_t;
 /// An opaque per-process start stamp. Linux: clock ticks since boot
 /// (`/proc/<pid>/stat` field 22). macOS: the kernel's per-boot unique
 /// process id (`p_uniqueid`), not a time. Compared for equality with a value
-/// read on the same host, so the units don't matter. Both only grow within a
-/// boot, so while a recorded process still lives (which proves the same
-/// boot) a smaller stamp than its own means an earlier birth.
+/// read on the same host in the same boot ([`boot_id`]), so the units don't
+/// matter.
 pub type StartTime = u64;
 
 /// What the platform layer reads about one live process.
@@ -148,14 +147,30 @@ pub fn identify(pid: Pid) -> Option<crate::state::ProcId> {
     })
 }
 
-/// The value of `name` in the environment `pid` was exec'd with. `None`
-/// when unset or unreadable: another user's process, and on macOS also
-/// Apple's own binaries (`/bin/sh`), whose environment the kernel withholds.
-pub fn env_var(pid: Pid, name: &str) -> Option<String> {
-    let env = imp::environ(pid)?;
-    env.split(|&b| b == 0)
-        .filter_map(|kv| std::str::from_utf8(kv).ok()?.split_once('='))
-        .find_map(|(k, v)| (k == name).then(|| v.to_string()))
+/// The live members of `pgid` with their start stamps. Stamp and group are
+/// checked as one: a pid that left the group and was recycled between the
+/// listing and the read is dropped, as is a member that can't be read.
+pub fn group_ids(pgid: Pid) -> io::Result<Vec<crate::state::ProcId>> {
+    Ok(group_members(pgid)?
+        .into_iter()
+        .filter_map(|pid| {
+            // macOS reads the group and the stamp in two calls; the same
+            // stamp on both sides of the second group read ties them.
+            let before = imp::stat(pid)?;
+            let s = imp::stat(pid)?;
+            (s.start == before.start && s.pgid == pgid).then_some(crate::state::ProcId {
+                pid: pid as u32,
+                start: s.start,
+            })
+        })
+        .collect())
+}
+
+/// Identifies this boot: pids and start stamps from another one mean
+/// nothing here. `None` when unreadable; the caller fails closed.
+pub fn boot_id() -> Option<String> {
+    static CACHE: OnceLock<Option<String>> = OnceLock::new();
+    CACHE.get_or_init(imp::boot_id).clone()
 }
 
 /// `(pid, comm)` of the live members of `pgid`, for diagnostics (G2, G3).
@@ -226,7 +241,7 @@ pub fn adopt_orphans() {
 }
 
 /// Reap adopted orphans that have exited, but never `keep` (the top
-/// command, whose status and rusage [`poll_child`] collects): stop at it.
+/// command, whose rusage [`wait_child`] collects): stop at it.
 pub fn reap_adopted(keep: Pid) {
     imp::reap_adopted(keep);
 }
@@ -268,36 +283,38 @@ pub enum ChildState {
     Running,
     /// Stopped by this signal (SIGTTIN, SIGSTOP). Reported once per stop.
     Stopped(libc::c_int),
-    Exited(ExitStatus, Rusage),
+    /// Exited and not reaped: the caller collects it with [`wait_child`].
+    Exited(ExitStatus),
 }
 
-/// [`wait_child`] without blocking, also reporting a stop (`WUNTRACED`):
-/// a non-leader's job stopped on SIGTTIN must not leave muzzle waiting on
-/// it forever, holding its slots (D16, f-tcsetpgrp).
+/// Whether child `pid` has exited or stopped, without blocking and without
+/// reaping it. Until [`wait_child`] the zombie keeps its pid, and so the
+/// number of the group it led, from being reused (G4). Stops are reported
+/// because a non-leader's job stopped on SIGTTIN must not leave muzzle
+/// waiting on it forever, holding its slots (D16, f-tcsetpgrp).
 pub fn poll_child(pid: Pid) -> io::Result<ChildState> {
-    let mut status: libc::c_int = 0;
-    // SAFETY: a zeroed rusage is a valid value of a plain C struct.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    loop {
-        // SAFETY: both out-pointers are valid for the call's duration.
-        let r = unsafe { libc::wait4(pid, &mut status, libc::WNOHANG | libc::WUNTRACED, &mut ru) };
-        if r == 0 {
-            return Ok(ChildState::Running);
-        }
-        if r == pid {
-            if libc::WIFSTOPPED(status) {
-                return Ok(ChildState::Stopped(libc::WSTOPSIG(status)));
-            }
-            return Ok(ChildState::Exited(
-                ExitStatus::from_raw(status),
-                rusage(&ru),
-            ));
-        }
-        let err = io::Error::last_os_error();
-        if r < 0 && err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
+    use rustix::io::{Errno, retry_on_intr};
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
+    let id = rustix::process::Pid::from_raw(pid).ok_or(io::ErrorKind::InvalidInput)?;
+    let poll = |options| retry_on_intr(|| waitid(WaitId::Pid(id), options | WaitIdOptions::NOHANG));
+    // Neither signal nor code: macOS reports a stop here too, though not
+    // asked for one. The second call takes it.
+    if let Some(s) = poll(WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)?
+        && let Some(raw) = s
+            .terminating_signal()
+            // As wait(2) encodes it, a byte up.
+            .or_else(|| s.exit_status().map(|code| (code & 0xff) << 8))
+    {
+        return Ok(ChildState::Exited(ExitStatus::from_raw(raw)));
+    }
+    match poll(WaitIdOptions::STOPPED) {
+        Ok(s) => Ok(s
+            .and_then(|s| s.stopping_signal())
+            .map_or(ChildState::Running, ChildState::Stopped)),
+        // Exited since the first call, and Linux has no stop to wait for in
+        // a zombie. The next poll reports the exit.
+        Err(Errno::CHILD) => Ok(ChildState::Running),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -642,6 +659,61 @@ mod tests {
         assert_eq!(status.code(), Some(7));
         assert!(ru.cpu_s > 0.0, "cpu_s = {}", ru.cpu_s);
         assert!(ru.max_rss_bytes > 100 << 10, "rss = {}", ru.max_rss_bytes);
+    }
+
+    /// Poll until `pid` isn't running; panics after 5 s.
+    fn settled(pid: Pid) -> ChildState {
+        let mut found = None;
+        assert!(eventually(|| match poll_child(pid).unwrap() {
+            ChildState::Running => false,
+            s => {
+                found = Some(s);
+                true
+            }
+        }));
+        found.unwrap()
+    }
+
+    /// G4: the zombie holds the pid, and so the number of the group it led,
+    /// until `wait_child`.
+    #[test]
+    fn poll_child_reports_an_exit_and_leaves_the_child_unreaped() {
+        for (script, code, signal) in [
+            ("exit 7", Some(7), None),
+            ("kill -TERM $$; sleep 9", None, Some(libc::SIGTERM)),
+        ] {
+            let pid = spawn_pid(script);
+            for _ in 0..2 {
+                let ChildState::Exited(s) = settled(pid) else {
+                    panic!("{script}: stopped");
+                };
+                assert_eq!((s.code(), s.signal()), (code, signal), "{script}");
+            }
+            let (s, _) = wait_child(pid).unwrap();
+            assert_eq!((s.code(), s.signal()), (code, signal), "{script}");
+            assert!(poll_child(pid).is_err(), "reaped");
+        }
+    }
+
+    #[test]
+    fn poll_child_reports_each_stop_once() {
+        let pid = spawn_pid("exec sleep 30");
+        for _ in 0..2 {
+            kill(pid, libc::SIGSTOP);
+            assert!(matches!(settled(pid), ChildState::Stopped(libc::SIGSTOP)));
+            assert!(matches!(poll_child(pid).unwrap(), ChildState::Running));
+            kill(pid, libc::SIGCONT);
+        }
+        kill(pid, libc::SIGKILL);
+        assert!(matches!(settled(pid), ChildState::Exited(_)));
+        wait_child(pid).unwrap();
+    }
+
+    #[test]
+    fn boot_id_is_known_and_stable() {
+        let id = boot_id().expect("a boot id");
+        assert!(id.len() > 8 && !id.contains(char::is_whitespace), "{id:?}");
+        assert_eq!(boot_id(), Some(id));
     }
 
     #[test]

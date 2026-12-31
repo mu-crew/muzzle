@@ -347,6 +347,70 @@ fn an_out_dir_with_foreign_entries_is_refused_untouched() {
     );
 }
 
+/// A link under a name bench writes leads somewhere that isn't bench's, even
+/// beside a genuine marker; as the marker it proves nothing.
+#[test]
+fn an_out_dir_with_links_is_refused_and_their_targets_untouched() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let trace = one_call(dir.path(), "gate", "worker", 0.1);
+    let mine = dir.path().join("mine");
+    std::fs::create_dir(&mine).unwrap();
+    std::fs::write(mine.join("keep"), "mine").unwrap();
+    for name in [
+        ".muzzle-bench",
+        "state",
+        "reports",
+        "runs.jsonl",
+        "probe-repo",
+        "result.json",
+        "summary.md",
+    ] {
+        let out = dir.path().join(format!("out-{name}"));
+        std::fs::create_dir(&out).unwrap();
+        // A link to a file, to a directory, or to nothing.
+        for target in [mine.join("keep"), mine.clone(), mine.join("new")] {
+            if name != ".muzzle-bench" {
+                std::fs::write(out.join(".muzzle-bench"), "").unwrap();
+            }
+            symlink(&target, out.join(name)).unwrap();
+            let args = ["bench", "run", trace.to_str().unwrap(), "--mode", "none"];
+            let args = [&args[..], &["--out", out.to_str().unwrap()]].concat();
+            let o = muzzle(dir.path(), &args);
+            assert_eq!(o.status.code(), Some(2), "{name} -> {target:?}: {o:?}");
+            assert!(String::from_utf8_lossy(&o.stderr).contains(name), "{o:?}");
+            assert_eq!(std::fs::read_link(out.join(name)).unwrap(), target);
+            assert_eq!(std::fs::read_dir(&mine).unwrap().count(), 1, "{name}");
+            assert_eq!(std::fs::read_to_string(mine.join("keep")).unwrap(), "mine");
+            std::fs::remove_file(out.join(name)).unwrap();
+        }
+    }
+}
+
+/// Another run in the same `--out` would clear the state and results of the
+/// one that is still replaying.
+#[test]
+fn an_out_dir_in_use_is_refused_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = one_call(dir.path(), "gate", "worker", 0.1);
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join(".muzzle-bench"), "").unwrap();
+    std::fs::write(out.join("runs.jsonl"), "the other's").unwrap();
+    let args = ["bench", "run", trace.to_str().unwrap(), "--mode", "none"];
+    let args = [&args[..], &["--out", out.to_str().unwrap()]].concat();
+    let other = std::fs::File::open(&out).unwrap();
+    other.lock().unwrap();
+    let o = muzzle(dir.path(), &args);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stderr).contains("another bench run"));
+    let runs = std::fs::read_to_string(out.join("runs.jsonl")).unwrap();
+    assert_eq!(runs, "the other's");
+    drop(other);
+    assert!(muzzle(dir.path(), &args).status.success());
+    assert!(out.join("result.json").exists());
+}
+
 /// muzzle-src-core-004: 1e30 is finite but no `Duration`; the conversion
 /// panicked after the first sample.
 #[test]

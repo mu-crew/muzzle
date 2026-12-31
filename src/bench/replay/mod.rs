@@ -16,7 +16,8 @@ pub use trace::{
 };
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,17 +89,11 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::from(crate::exit::USAGE));
     }
 
-    let out = args.out.clone().unwrap_or_else(|| {
-        let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
-        PathBuf::from(format!("muzzle-bench-{ts}-{mode:?}-{tier:?}").to_lowercase())
-    });
-    if let Some(taken) = foreign_entry(&out)? {
-        eprintln!(
-            "muzzle: --out {}: {taken:?} is already there and not from an earlier bench run (no {MARKER}); \
-             bench run would replace it. Move it away or name another directory",
-            out.display()
-        );
-        return Ok(ExitCode::from(crate::exit::USAGE));
+    // Before the slow tier 2 setup; `claim_out` decides, under its lock.
+    if let Some(out) = &args.out
+        && let Some(taken) = foreign_entry(out)?
+    {
+        return Ok(refuse_out(out, &foreign_msg(taken)));
     }
 
     let real = match tier {
@@ -127,14 +122,30 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
         }
     };
 
-    std::fs::create_dir_all(&out)?;
+    let out = match &args.out {
+        Some(out) => {
+            std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+            out.clone()
+        }
+        None => {
+            let ts = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
+            new_dir(&format!("muzzle-bench-{ts}-{mode:?}-{tier:?}").to_lowercase())?
+        }
+    };
     let out = out.canonicalize()?;
-    std::fs::write(out.join(MARKER), "")?;
+    // Held until the results are written.
+    let _lock = match claim_out(&out)? {
+        Ok(lock) => lock,
+        Err(why) => return Ok(refuse_out(&out, &why)),
+    };
     // A fresh queue and log every time: the bench measures one replay.
     for stale in ["state", "reports", "runs.jsonl"] {
         remove(&out.join(stale))?;
     }
-    std::fs::create_dir_all(out.join("reports"))?;
+    // Not `create_dir_all`, which takes a link to a directory for one.
+    for dir in ["state", "reports"] {
+        std::fs::create_dir(out.join(dir)).with_context(|| format!("creating {dir}"))?;
+    }
 
     let plan = Arc::new(Plan {
         mode,
@@ -194,7 +205,7 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
     let runs_src = out.join("state/muzzle/runs.jsonl");
     let runs = std::fs::read_to_string(&runs_src).unwrap_or_default();
     if mode == BenchMode::Muzzle {
-        std::fs::write(out.join("runs.jsonl"), &runs)?;
+        publish(&out, "runs.jsonl", &runs)?;
     }
     let budget = crate::state::Store::open(out.join("state/muzzle"))
         .and_then(|s| s.read())
@@ -218,11 +229,12 @@ pub fn run_main(args: &BenchRunArgs) -> anyhow::Result<ExitCode> {
         budget,
         cfg: plan.config.hash(),
     });
-    std::fs::write(
-        out.join("result.json"),
-        serde_json::to_string_pretty(&result)? + "\n",
+    publish(
+        &out,
+        "result.json",
+        &(serde_json::to_string_pretty(&result)? + "\n"),
     )?;
-    std::fs::write(out.join("summary.md"), summary(&result))?;
+    publish(&out, "summary.md", &summary(&result))?;
     eprintln!("muzzle: bench: wrote {}", out.join("result.json").display());
     Ok(ExitCode::SUCCESS)
 }
@@ -241,24 +253,98 @@ const OUTPUTS: [&str; 6] = [
     "summary.md",
 ];
 
-/// The first of [`OUTPUTS`] already in `out` that no bench run put there.
+/// The first entry in `out` that no bench run put there: one of [`OUTPUTS`]
+/// without a [`MARKER`], or a link under any of these names. Bench makes no
+/// links, and following one would write or delete somewhere else.
 fn foreign_entry(out: &Path) -> anyhow::Result<Option<&'static str>> {
-    // Not `exists`: a dangling link would be replaced too, and an
-    // unreadable directory is an error, not an empty one.
-    let there = |name: &str| match out.join(name).symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+    // Not `exists`: it follows links, and an unreadable directory is an
+    // error, not an empty one.
+    let look = |name: &str| match out.join(name).symlink_metadata() {
+        Ok(m) => Ok(Some(m.file_type())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("looking for {name} in {}", out.display())),
     };
-    if there(MARKER)? {
-        return Ok(None);
-    }
+    let marked = match look(MARKER)? {
+        Some(t) if !t.is_file() => return Ok(Some(MARKER)),
+        t => t.is_some(),
+    };
     for name in OUTPUTS {
-        if there(name)? {
+        if look(name)?.is_some_and(|t| !marked || t.is_symlink()) {
             return Ok(Some(name));
         }
     }
     Ok(None)
+}
+
+fn foreign_msg(taken: &str) -> String {
+    format!(
+        "{taken:?} is already there and not from an earlier bench run (a link, or no {MARKER}); \
+         bench run would replace it. Move it away or name another directory"
+    )
+}
+
+fn refuse_out(out: &Path, why: &str) -> ExitCode {
+    eprintln!("muzzle: --out {}: {why}", out.display());
+    ExitCode::from(crate::exit::USAGE)
+}
+
+/// Makes `out` this run's: locks the directory, so that no other bench run
+/// clears it or publishes there meanwhile, then checks and marks it. `Err` is
+/// why it can't be had. The lock goes with the file, or with the process.
+fn claim_out(out: &Path) -> anyhow::Result<Result<File, String>> {
+    let lock = File::open(out).with_context(|| format!("opening {}", out.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Ok(Err("another bench run is using it".into()));
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", out.display()));
+        }
+    }
+    if let Some(taken) = foreign_entry(out)? {
+        return Ok(Err(foreign_msg(taken)));
+    }
+    match create_new(&out.join(MARKER)) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("marking {}", out.display()))
+        }
+        _ => Ok(Ok(lock)),
+    }
+}
+
+/// Creates `name`, or `name-2`, `name-3`, … when it is taken: two runs in one
+/// second must not share a directory.
+fn new_dir(name: &str) -> anyhow::Result<PathBuf> {
+    let mut n = 1;
+    loop {
+        let dir = match n {
+            1 => PathBuf::from(name),
+            n => PathBuf::from(format!("{name}-{n}")),
+        };
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+}
+
+/// A file that wasn't there: `O_EXCL` doesn't follow a link either.
+fn create_new(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Writes `out/name` through a temp file and a rename, which replaces a link
+/// of that name instead of writing through it.
+fn publish(out: &Path, name: &str, text: &str) -> anyhow::Result<()> {
+    let tmp = out.join(format!(".{name}.tmp"));
+    // A crashed run's.
+    remove(&tmp)?;
+    create_new(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, out.join(name)))
+        .with_context(|| format!("writing {name} in {}", out.display()))
 }
 
 /// Removes a file, link or directory tree, if it is there. A leftover would
@@ -281,4 +367,54 @@ pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_directories_never_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = dir.path().join("bench").to_str().unwrap().to_string();
+        let made: Vec<PathBuf> = (0..3).map(|_| new_dir(&name).unwrap()).collect();
+        let want = ["bench", "bench-2", "bench-3"].map(|n| dir.path().join(n));
+        assert_eq!(made, want);
+        // A dangling link is taken too, and not followed.
+        std::os::unix::fs::symlink(dir.path().join("x"), dir.path().join("l")).unwrap();
+        let l = dir.path().join("l").to_str().unwrap().to_string();
+        assert_eq!(new_dir(&l).unwrap(), dir.path().join("l-2"));
+        assert!(!dir.path().join("x").exists());
+    }
+
+    #[test]
+    fn publish_replaces_a_link_and_not_what_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, mine) = (dir.path().join("out"), dir.path().join("mine"));
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&mine, "mine").unwrap();
+        for name in ["result.json", ".result.json.tmp"] {
+            std::os::unix::fs::symlink(&mine, out.join(name)).unwrap();
+        }
+        publish(&out, "result.json", "new").unwrap();
+        let result = out.join("result.json");
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), "new");
+        assert!(result.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_claimed_directory_is_refused_until_it_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = claim_out(dir.path()).unwrap().unwrap();
+        assert!(
+            claim_out(dir.path())
+                .unwrap()
+                .unwrap_err()
+                .contains("another")
+        );
+        drop(first);
+        assert!(claim_out(dir.path()).unwrap().is_ok());
+    }
 }

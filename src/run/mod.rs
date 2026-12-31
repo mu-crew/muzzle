@@ -642,6 +642,8 @@ mod tests {
             grace: false,
             job_procs: Vec::new(),
             muzzle: None,
+            boot: None,
+            unit: None,
             claim: Claim {
                 slots: 2,
                 class: Class::Normal,

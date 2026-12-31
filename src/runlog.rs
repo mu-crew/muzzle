@@ -145,7 +145,9 @@ fn archive_late(dir: &Path, month: &str, mut lines: &[u8]) -> anyhow::Result<()>
 
 /// Writes `lines` gzipped to `dest`, after the bytes of the archive `keep`
 /// if given (a gzip file may have several members): temp file, fsync,
-/// rename, so a crash leaves the old archive or the new one.
+/// rename, so a crash leaves the old archive or the new one. An added member
+/// starts with a newline: the archive may end in a line a crash tore, which
+/// would swallow the first added one. Readers skip the blank line.
 fn write_archive(
     dir: &Path,
     month: &str,
@@ -166,6 +168,9 @@ fn write_archive(
                 .with_context(|| format!("copying {}", old.display()))?;
         }
         let mut gz = GzEncoder::new(out, Compression::default());
+        if keep.is_some() {
+            gz.write_all(b"\n")?;
+        }
         io::copy(lines, &mut gz)?;
         gz.finish()?
             .sync_all()
@@ -773,7 +778,7 @@ mod tests {
         append(dir.path(), &[rec(oct + 1000), rec(nov15() + 1000)], nov15()).unwrap();
         assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
         let gz = dir.path().join("runs-2026-10.jsonl.gz");
-        assert_eq!(gunzip(&gz), line(oct) + &line(oct + 1000));
+        assert_eq!(gunzip(&gz), line(oct) + "\n" + &line(oct + 1000));
         let live = fs::read_to_string(dir.path().join(LIVE)).unwrap();
         assert_eq!(live, line(nov15()) + &line(nov15() + 1000));
         append(dir.path(), &[rec(dec)], dec).unwrap();
@@ -793,6 +798,34 @@ mod tests {
         assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
         append(dir.path(), &[rec(dec)], dec).unwrap();
         assert_eq!(oct_only(dir.path()), 1);
+    }
+
+    /// A crash mid-append left October's last line torn, with no newline.
+    /// The late line used to run into it, and both were lost.
+    #[test]
+    fn a_late_line_survives_a_torn_archive_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let oct = nov15() - 20 * DAY;
+        let line = |ms| serde_json::to_string(&rec(ms)).unwrap() + "\n";
+        let torn = &line(oct + 1000)[..40];
+        fs::write(dir.path().join(LIVE), line(oct) + torn).unwrap();
+        append(dir.path(), &[rec(nov15())], nov15()).unwrap();
+        let late = [rec(oct + 2000), rec(oct + 3000)];
+        append(dir.path(), &late, nov15()).unwrap();
+        assert_eq!(names(dir.path()), ["runs-2026-10.jsonl.gz", "runs.jsonl"]);
+        let text = read(dir.path(), None).unwrap();
+        let ends: Vec<String> = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
+            .map(|r| r.end)
+            .collect();
+        let want = [oct, oct + 2000, oct + 3000, nov15()].map(crate::admit::rfc3339);
+        assert_eq!(ends, want, "{text}");
+        // Only the torn line itself is unreadable, blank lines aside.
+        let bad = text
+            .lines()
+            .filter(|l| !l.is_empty() && serde_json::from_str::<RunRecord>(l).is_err());
+        assert_eq!(bad.collect::<Vec<_>>(), [torn]);
     }
 
     /// An October archive that holds December lines too is only opened for

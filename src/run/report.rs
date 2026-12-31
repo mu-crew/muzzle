@@ -105,8 +105,7 @@ pub(super) fn round3(x: f64) -> f64 {
 
 /// G2: the `runs.jsonl` line of a run refused behind its caller's own
 /// orphaned claim. It never waited or ran. `slots` is what it would have
-/// held, capped to the budget (D8): `report` reads a rule's current setting
-/// off its newest line, and a raw `--slots 999` is nobody's setting.
+/// held, capped to the budget (D8), as every other line's.
 pub(super) fn overlap_record(claim: &Claim, budget: u32) -> RunRecord {
     RunRecord {
         v: 1,

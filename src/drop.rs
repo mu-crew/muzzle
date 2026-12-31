@@ -3,17 +3,12 @@
 //!
 //! Three phases, so the state lock is never held while waiting on a job:
 //! 1. validate the selectors (before any state access), read the state, pick
-//!    the holders, and with `--kill` attribute each group to its claim and
-//!    stop scope-only jobs (a refusal changes nothing);
-//! 2. remove the holders and append their `killed: "dropped"` lines;
-//! 3. with `--kill`, signal the `(pid, start, pgid)`-verified members, no
-//!    lock.
-//!
-//! The claim goes *before* the signals, not after as G4 first wrote it: a
-//! live muzzle outside the group reaps the signalled job and releases its
-//! ticket within the grace poll, and whoever removes the holder first owns
-//! the terminal record (u4_drop_terminal_record). The price is that the
-//! slots free up to `GRACE` before the job is gone.
+//!    the holders, and with `--kill` tie each job to its claim (a refusal
+//!    changes nothing);
+//! 2. with `--kill`, end the jobs, no lock. A claim whose job can't be shown
+//!    to be gone stays;
+//! 3. remove the holders and append their `killed: "dropped"` lines. One that
+//!    its muzzle or keeper released meanwhile has its line already.
 
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -22,16 +17,16 @@ use crate::admit::rfc3339;
 use crate::cli::DropArgs;
 use crate::exit;
 use crate::proc;
-use crate::state::{Holder, Killed, ProcId, RunRecord, State, Store, hold_token};
+use crate::state::{Holder, Killed, ProcId, RunRecord, ScopeProbe, State, Store};
 use crate::status::now_ms;
 
 /// SIGTERM to SIGKILL grace, polled every [`POLL`].
 const GRACE: Duration = Duration::from_secs(5);
-const POLL: Duration = Duration::from_millis(100);
-
-/// A group member as snapshotted: signalled only while `(pid, start)` still
-/// matches and the pid is still in the group, so a recycled pid is never hit.
-type Member = (proc::Pid, proc::StartTime, proc::Pid);
+/// How long a SIGKILLed job gets to be gone.
+const SETTLE: Duration = Duration::from_secs(2);
+/// Short, because a group is followed by its known members: a worker that
+/// forks and then exits must be seen in between (see [`Group::look`]).
+const POLL: Duration = Duration::from_millis(20);
 
 /// The selector check, which needs no state: run before the store is opened
 /// so a bad invocation never reads (or quarantines) `state.json`.
@@ -163,158 +158,314 @@ fn mine(pid: proc::Pid, start: proc::StartTime) -> bool {
     proc::is_alive(pid, start) && euid_of(pid) == Some(me) && proc::is_alive(pid, start)
 }
 
-/// Whether the live members `all` of `h`'s group are `h`'s own, and not a
-/// replacement group that reused the pgid (G4: no PGID-reuse). The kernel
-/// doesn't hand out a number that still names a group, so one member known
-/// to be the job's proves the whole group. Evidence, any:
-/// - a process recorded for the claim (its muzzle, the top command, the
-///   members at a keeper handoff) is in the group with its recorded start;
-/// - a keeper holds the claim and a member was born before it: the job was
-///   still running at the handoff, so a group that reused the pgid is
-///   younger than the keeper. Only while the keeper lives, since start
-///   stamps don't order across a reboot. Holders from before `job_procs`
-///   have this too;
-/// - `h`'s muzzle is alive and a member descends from it;
-/// - a member carries the claim's `MUZZLE_HOLD`, which names the muzzle by
-///   pid and start (`holds_token`).
+/// Whether the listing `now` of group `pgid` is the claim's own, and not of
+/// a group that reused the number (G4). The kernel doesn't hand out a number
+/// that still names a group, so one member known to be the job's proves the
+/// whole group, if it is `there`, still in the group, after the listing: then
+/// the group was never empty in between. Known are
+/// - the processes in `known`, by pid and start: recorded for the claim in
+///   this boot, or since seen in the group while it was proven;
+/// - those in the claim's own scope (`in_scope`).
 ///
-/// A group leader that contradicts the record is a reuse, and rules
-/// everything else out: the recorded pid with another start, or a leader
-/// younger than the keeper, which only took over once the top command had
-/// ended.
+/// Nothing else is evidence. An age isn't: a start stamp can tie, and a
+/// process older than the keeper can join a new group. `MUZZLE_HOLD` isn't:
+/// anyone can set it, and a daemon that left the job still carries it. Nor
+/// is G1's `orphan_procs`, sampled by bare pgid.
 ///
-/// G1's `orphan_procs` is not evidence: it samples by bare pgid, so after a
-/// reuse it attests to the replacement group.
-///
-/// An empty group has nothing to signal and needs no evidence.
+/// A leader with a known pid and another start is a reuse whatever else.
 fn attributed(
-    h: &Holder,
-    all: &[ProcId],
-    owner_alive: bool,
-    descends: impl Fn(ProcId) -> bool,
-    holds_token: impl Fn(ProcId) -> bool,
+    pgid: proc::Pid,
+    known: &[ProcId],
+    now: &[ProcId],
+    in_scope: impl Fn(ProcId) -> bool,
+    there: impl Fn(ProcId) -> bool,
 ) -> bool {
-    if all.is_empty() {
-        return true;
-    }
-    let owner = ProcId {
-        pid: h.pid,
-        start: h.start,
-    };
-    let recorded = || h.job_procs.iter().copied().chain(h.muzzle).chain([owner]);
-    let kept = h.kept && owner_alive;
-    if let Some(leader) = all.iter().find(|m| Some(m.pid) == h.pgid)
-        && (recorded().any(|r| r.pid == leader.pid && r.start != leader.start)
-            || (kept && leader.start > h.start))
-    {
-        return false;
-    }
-    recorded().any(|r| all.contains(&r))
-        || (kept && all.iter().any(|m| m.start <= h.start))
-        || (owner_alive && all.iter().any(|&m| descends(m)))
-        || all.iter().any(|&m| holds_token(m))
-}
-
-/// The members of `h`'s group we may signal, with their start times,
-/// excluding our own process group and ourselves. `Err` when the group
-/// can't be attributed to the claim: nothing may be signalled then.
-fn snapshot(h: &Holder, pgid: proc::Pid) -> Result<Vec<Member>, String> {
-    // SAFETY: getpgrp/getpid have no preconditions.
-    let (own_pg, own_pid) = unsafe { (libc::getpgrp(), libc::getpid()) };
-    if pgid == own_pg || pgid <= 1 {
-        return Ok(Vec::new());
-    }
-    // A member's stamp is read, then its group re-checked, so a pid that
-    // left and was recycled between listing and reading is dropped.
-    let members = proc::group_members(pgid).map_err(|e| {
-        format!(
-            "ticket {}: cannot list process group {pgid} ({e}); not signalling. Drop it without --kill",
-            h.ticket
-        )
-    })?;
-    let all: Vec<ProcId> = members
-        .into_iter()
-        .filter_map(|p| {
-            let id = proc::identify(p)?;
-            (proc::pgid(p) == Some(pgid)).then_some(id)
-        })
-        .collect();
-    let (hp, hs) = (h.pid as proc::Pid, h.start);
-    let descends = |m: ProcId| {
-        proc::ancestors(m.pid as proc::Pid)
+    let reused = now.iter().any(|m| {
+        m.pid == pgid as u32 && known.iter().any(|k| k.pid == m.pid && k.start != m.start)
+    });
+    !reused
+        && now
             .iter()
-            .any(|a| a.pid == hp && a.start == hs)
-    };
-    let token = hold_token(
-        h.ticket,
-        h.muzzle.unwrap_or(ProcId {
-            pid: h.pid,
-            start: h.start,
-        }),
-    );
-    // The stamp is re-checked after the read, so the environment belongs to
-    // the sampled process.
-    let holds_token = |m: ProcId| {
-        let pid = m.pid as proc::Pid;
-        proc::env_var(pid, "MUZZLE_HOLD").as_ref() == Some(&token) && proc::is_alive(pid, m.start)
-    };
-    if !attributed(h, &all, proc::is_alive(hp, hs), descends, holds_token) {
-        return Err(format!(
-            "ticket {}: process group {pgid} can't be tied to this claim (its pgid may have been reused); not signalling. Drop it without --kill",
-            h.ticket
-        ));
-    }
-    Ok(all
-        .into_iter()
-        .map(|m| (m.pid as proc::Pid, m.start, pgid))
-        .filter(|&(p, s, _)| p != own_pid && mine(p, s))
-        .collect())
+            .any(|&m| (known.contains(&m) || in_scope(m)) && there(m))
 }
 
-fn signal(members: &[Member], sig: libc::c_int) {
-    for &(pid, start, pgid) in members {
-        if proc::is_alive(pid, start) && proc::pgid(pid) == Some(pgid) {
-            // SAFETY: pid was verified against its start time just above.
-            unsafe { libc::kill(pid, sig) };
+/// Whether `m` runs in the scope `unit`; false on macOS.
+fn in_unit(m: ProcId, unit: Option<&str>) -> bool {
+    unit.is_some_and(|unit| {
+        proc::cgroup_of(m.pid as proc::Pid).is_some_and(|dir| dir.iter().any(|part| *part == *unit))
+    })
+}
+
+/// What a [`Group::look`] found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Look {
+    Empty,
+    /// Proven the claim's; `known` has every member.
+    Ours,
+    /// Has members, but nothing shows whose.
+    Unknown,
+}
+
+/// The process group of a claim being killed.
+#[derive(Debug)]
+struct Group {
+    pgid: proc::Pid,
+    known: Vec<ProcId>,
+    unit: Option<String>,
+}
+
+impl Group {
+    /// List the group again, and learn the members it gained.
+    fn look(&mut self) -> Look {
+        let pgid = self.pgid;
+        let now = proc::group_ids(pgid).unwrap_or_default();
+        let there = |m: ProcId| {
+            let pid = m.pid as proc::Pid;
+            proc::pgid(pid) == Some(pgid) && proc::is_alive(pid, m.start)
+        };
+        let in_scope = |m| in_unit(m, self.unit.as_deref());
+        if attributed(pgid, &self.known, &now, in_scope, there) {
+            for m in now {
+                if !self.known.contains(&m) {
+                    self.known.push(m);
+                }
+            }
+            return Look::Ours;
+        }
+        // Not from `now`, which lacks the members we may not read.
+        match proc::group_members(pgid) {
+            Ok(m) if m.is_empty() => Look::Empty,
+            _ => Look::Unknown,
+        }
+    }
+
+    /// Signals the `wanted` members that are ours to signal, each only while
+    /// its `(pid, start)` matches and it is in the group, so a recycled pid
+    /// is never hit.
+    fn signal(&self, sig: libc::c_int, wanted: impl Fn(ProcId) -> bool) {
+        for m in self.known.iter().filter(|&&m| wanted(m)) {
+            let pid = m.pid as proc::Pid;
+            if proc::pgid(pid) == Some(self.pgid) && mine(pid, m.start) {
+                // SAFETY: pid was verified against its start time just above.
+                unsafe { libc::kill(pid, sig) };
+            }
+        }
+    }
+
+    /// SIGKILL, after a [`Look::Ours`]. The whole group in one call when all
+    /// of it is ours to signal: member by member, a build forking all the
+    /// time would leave one behind that nothing known vouches for.
+    fn kill(&self) {
+        let mut left = self.known.iter().filter(|m| {
+            let pid = m.pid as proc::Pid;
+            proc::pgid(pid) == Some(self.pgid) && proc::is_alive(pid, m.start)
+        });
+        // One at least: with nobody known left the number may be another's.
+        if left
+            .next()
+            .is_some_and(|m| left.chain([m]).all(|m| mine(m.pid as proc::Pid, m.start)))
+        {
+            // SAFETY: `look` just found this group to be the claim's.
+            unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        } else {
+            self.signal(libc::SIGKILL, |_| true);
         }
     }
 }
 
-fn any_alive(members: &[Member]) -> bool {
-    members.iter().any(|&(p, s, _)| proc::is_alive(p, s))
-}
-
-/// SIGTERM, up to [`GRACE`] for them to exit, then SIGKILL the survivors.
-fn terminate(members: &[Member]) {
-    signal(members, libc::SIGTERM);
-    let deadline = Instant::now() + GRACE;
-    while any_alive(members) && Instant::now() < deadline {
-        std::thread::sleep(POLL);
+/// The scope `h`'s job was started in, if it is certain to be that one: from
+/// this boot, and named for the muzzle that spawned the job and the ticket
+/// (`run::scope::unit_name`).
+fn verified_unit<'a>(h: &'a Holder, boot: Option<&str>) -> Option<&'a str> {
+    if boot.is_none() || h.boot.as_deref() != boot {
+        return None;
     }
-    signal(members, libc::SIGKILL);
+    let m = h.muzzle.unwrap_or(ProcId {
+        pid: h.pid,
+        start: h.start,
+    });
+    let name = format!("-{}-{}-{}.scope", m.pid, m.start, h.ticket);
+    h.unit.as_deref().filter(|u| u.ends_with(&name))
 }
 
-/// D16a: a container job lives outside the group, in its scope. `Err` says
-/// why it was not stopped: the manager is unreachable or `systemctl stop`
-/// failed.
-fn stop_scope(unit: &str) -> Result<(), String> {
+/// What `--kill` has to end for one claim.
+#[derive(Debug)]
+struct Plan {
+    ticket: u64,
+    /// The job's scope, verified.
+    unit: Option<String>,
+    /// D16a: a container's job is only in the scope, so that has to empty
+    /// too. Any other job is done when its group is.
+    container: bool,
+    probe: Option<ScopeProbe>,
+    /// `None` when there is nothing to signal.
+    group: Option<Group>,
+    /// systemd is stopping the scope.
+    stopping: bool,
+}
+
+impl Plan {
+    /// Ties `h`'s job to the claim. `Err` when that fails: nothing may be
+    /// signalled then.
+    fn new(h: &Holder, boot: Option<&str>) -> Result<Plan, String> {
+        let unit = verified_unit(h, boot).map(String::from);
+        let refuse = |what: String| {
+            Err(format!(
+                "ticket {}: {what} can't be tied to this claim (its number was reused, or the claim is from another boot or an older muzzle); not signalling. Drop it without --kill",
+                h.ticket
+            ))
+        };
+        if let (Some(scope), None) = (&h.scope, &unit) {
+            return refuse(format!("scope {scope}"));
+        }
+        // SAFETY: getpgrp has no preconditions.
+        let own = unsafe { libc::getpgrp() };
+        let mut group = None;
+        if let Some(pgid) = h
+            .pgid
+            .map(|g| g as proc::Pid)
+            .filter(|&g| g > 1 && g != own)
+        {
+            let mut known = Vec::new();
+            if boot.is_some() && h.boot.as_deref() == boot {
+                known.extend(&h.job_procs);
+                known.extend(h.muzzle);
+                known.push(ProcId {
+                    pid: h.pid,
+                    start: h.start,
+                });
+            }
+            let mut g = Group {
+                pgid,
+                known,
+                unit: unit.clone(),
+            };
+            match g.look() {
+                Look::Empty => {}
+                Look::Ours => group = Some(g),
+                Look::Unknown => return refuse(format!("process group {pgid}")),
+            }
+        }
+        Ok(Plan {
+            ticket: h.ticket,
+            unit,
+            container: h.scope.is_some(),
+            probe: h.probe.clone(),
+            group,
+            stopping: false,
+        })
+    }
+
+    fn scope_done(&self) -> bool {
+        !self.container
+            || !self
+                .unit
+                .as_deref()
+                .is_some_and(|u| crate::run::scope_populated(u, self.probe.as_ref()))
+    }
+
+    /// SIGTERM to the whole job. systemd does it for a scope, where it also
+    /// reaches what left the group; the group gets it for the rest, or for
+    /// everything when there is no scope or no manager to ask.
+    fn begin(&mut self) -> Result<(), String> {
+        if let Some(unit) = &self.unit
+            && !(self.container && self.scope_done())
+        {
+            match systemctl(&["stop", "--no-block", unit]) {
+                Ok(()) => self.stopping = true,
+                // Only the scope has a container's job.
+                Err(e) if self.container => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if let Some(g) = &self.group {
+            // Not again to those in the scope: to many programs a second
+            // one means "now".
+            let unit = self.unit.as_deref().filter(|_| self.stopping);
+            g.signal(libc::SIGTERM, |m| !in_unit(m, unit));
+        }
+        Ok(())
+    }
+
+    fn done(&mut self) -> bool {
+        self.group.as_mut().is_none_or(|g| g.look() == Look::Empty) && self.scope_done()
+    }
+
+    fn kill_scope(&self) {
+        if let Some(unit) = self.unit.as_ref().filter(|_| self.stopping) {
+            // Fails when the scope emptied meanwhile; `done` decides.
+            let _ = systemctl(&["kill", "--signal=SIGKILL", unit]);
+        }
+    }
+
+    fn kill_group(&mut self) {
+        if let Some(g) = &mut self.group
+            && g.look() == Look::Ours
+        {
+            g.kill();
+        }
+    }
+
+    fn left(&self) -> String {
+        match (&self.group, &self.unit) {
+            (Some(g), _) if !matches!(proc::group_members(g.pgid), Ok(m) if m.is_empty()) => {
+                format!("process group {} still has processes", g.pgid)
+            }
+            (_, Some(unit)) => format!("{unit} still has processes"),
+            _ => "the job still has processes".into(),
+        }
+    }
+}
+
+/// `systemctl --user ARGS`. `Err` says why it failed: the manager is
+/// unreachable, or it refused.
+fn systemctl(args: &[&str]) -> Result<(), String> {
+    let what = args.join(" ");
     if !proc::systemd_user_reachable() {
-        return Err(format!(
-            "systemd user manager not reachable; could not stop {unit}"
-        ));
+        return Err(format!("systemd user manager not reachable, for {what}"));
     }
-    match Command::new("systemctl")
-        .args(["--user", "stop", unit])
-        .output()
-    {
+    match Command::new("systemctl").arg("--user").args(args).output() {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
-            "systemctl --user stop {unit} failed ({}): {}",
+            "systemctl --user {what} failed ({}): {}",
             o.status,
             String::from_utf8_lossy(&o.stderr).trim()
         )),
-        Err(e) => Err(format!("systemctl --user stop {unit}: {e}")),
+        Err(e) => Err(format!("systemctl --user {what}: {e}")),
     }
+}
+
+/// Ends the jobs of `plans` together: SIGTERM, up to [`GRACE`] for them to
+/// exit, then SIGKILL. Returns the tickets whose job isn't known to be gone,
+/// with why: a worker that forked in its SIGTERM handler, say, still uses the
+/// slots, so its claim must stay.
+fn end(mut plans: Vec<Plan>) -> Vec<(u64, String)> {
+    let mut failed = Vec::new();
+    plans.retain_mut(|p| match p.begin() {
+        Ok(()) => true,
+        Err(e) => {
+            failed.push((p.ticket, e));
+            false
+        }
+    });
+    let wait = |plans: &mut Vec<Plan>, within: Duration, kill: bool| {
+        let deadline = Instant::now() + within;
+        loop {
+            if kill {
+                plans.iter_mut().for_each(Plan::kill_group);
+            }
+            plans.retain_mut(|p| !p.done());
+            if plans.is_empty() || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+    };
+    wait(&mut plans, GRACE, false);
+    plans.iter().for_each(Plan::kill_scope);
+    wait(&mut plans, SETTLE, true);
+    failed.extend(plans.iter().map(|p| (p.ticket, p.left())));
+    failed
 }
 
 pub fn main(args: &DropArgs) -> anyhow::Result<ExitCode> {
@@ -335,53 +486,35 @@ pub fn main(args: &DropArgs) -> anyhow::Result<ExitCode> {
         println!("muzzle: nothing to drop");
         return Ok(ExitCode::SUCCESS);
     }
-    // Everything that can refuse happens here, before any side effect on
-    // the claims; scope-only jobs are stopped last since that one is not
-    // undoable, and a failure leaves the claims for a retry.
-    let mut plans: Vec<(u64, Vec<Member>)> = Vec::new();
+    let mut tickets: Vec<u64> = picked.iter().map(|h| h.ticket).collect();
+    let mut code = ExitCode::SUCCESS;
     if args.kill {
+        // Everything that can refuse for lack of evidence does so here,
+        // before anything is signalled.
+        let boot = proc::boot_id();
+        let mut plans = Vec::new();
         for h in &picked {
-            match h.pgid.map(|g| snapshot(h, g as proc::Pid)) {
-                Some(Ok(m)) => plans.push((h.ticket, m)),
-                Some(Err(msg)) => {
+            match Plan::new(h, boot.as_deref()) {
+                Ok(p) => plans.push(p),
+                Err(msg) => {
                     eprintln!("muzzle: drop: {msg}");
                     return Ok(ExitCode::from(exit::INTERNAL));
                 }
-                None => {}
             }
         }
-        for h in picked.iter().filter(|h| h.pgid.is_none()) {
-            if let Some(unit) = &h.scope
-                && let Err(e) = stop_scope(unit)
-            {
-                eprintln!(
-                    "muzzle: drop: ticket {}: no process group to signal and {e}; claim kept",
-                    h.ticket
-                );
-                return Ok(ExitCode::from(exit::INTERNAL));
-            }
+        // G4: the claim stays in state.json through the whole shutdown, so
+        // no other run is admitted onto slots still in use, and the state
+        // lock is never held across the grace. Only the claims whose job is
+        // gone are removed; a runner that exited and released itself
+        // meanwhile has already logged its own line.
+        for (ticket, why) in end(plans) {
+            eprintln!(
+                "muzzle: drop: ticket {ticket}: {why}; claim kept. Retry, or drop it without --kill"
+            );
+            tickets.retain(|t| *t != ticket);
+            code = ExitCode::from(exit::INTERNAL);
         }
     }
-    // G4: with --kill the claim stays in state.json through the whole
-    // shutdown (SIGTERM, up to GRACE, SIGKILL), so no other run is admitted
-    // onto slots still in use, and the state lock is never held across the
-    // grace. Only then is the holder removed; a runner that exited and
-    // released itself meanwhile has already logged its own line.
-    if args.kill {
-        for h in picked.iter().filter(|h| h.pgid.is_some()) {
-            if let Some(unit) = &h.scope
-                && let Err(e) = stop_scope(unit)
-            {
-                eprintln!(
-                    "muzzle: warning: ticket {}: could not stop scope: {e}",
-                    h.ticket
-                );
-            }
-        }
-        let all: Vec<Member> = plans.into_iter().flat_map(|(_, m)| m).collect();
-        terminate(&all);
-    }
-    let tickets: Vec<u64> = picked.iter().map(|h| h.ticket).collect();
     let now = now_ms();
     let dropped = store.update_logged(now, |s| {
         let budget = s.budget.map(|b| b.budget);
@@ -412,7 +545,7 @@ pub fn main(args: &DropArgs) -> anyhow::Result<ExitCode> {
             );
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
 }
 
 #[cfg(test)]
@@ -444,6 +577,8 @@ mod tests {
             grace: false,
             job_procs: Vec::new(),
             muzzle: None,
+            boot: None,
+            unit: None,
             claim: Claim {
                 slots: 2,
                 class: Class::Normal,
@@ -540,11 +675,13 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_excludes_own_group() {
+    fn own_group_is_nothing_to_signal() {
         // SAFETY: getpgrp has no preconditions.
-        let h = holder(1, "a", false, None);
-        assert!(snapshot(&h, unsafe { libc::getpgrp() }).unwrap().is_empty());
-        assert!(snapshot(&h, 1).unwrap().is_empty());
+        let own = unsafe { libc::getpgrp() } as u32;
+        for pgid in [own, 1] {
+            let p = Plan::new(&holder(1, "a", false, Some(pgid)), Some("b")).unwrap();
+            assert!(p.group.is_none());
+        }
     }
 
     #[test]
@@ -565,63 +702,49 @@ mod tests {
     }
 
     #[test]
-    fn attribution_needs_evidence() {
-        use crate::state::ProcCpu;
-        let mut h = holder(50, "a", false, Some(50));
+    fn a_group_is_attributed_only_by_a_known_member_still_in_it() {
         let no = |_: ProcId| false;
         let yes = |_: ProcId| true;
-        assert!(attributed(&h, &[], false, no, no));
-        // Leader present with the recorded start: ours. Another start: a
-        // reused pgid, whatever else looks right.
-        assert!(attributed(&h, &[id(50, 1), id(51, 9)], false, no, no));
-        assert!(!attributed(&h, &[id(50, 2), id(51, 9)], true, yes, yes));
-        // No leader, no evidence: ambiguous.
-        assert!(!attributed(&h, &[id(51, 9)], false, no, no));
-        // A sampled member is not evidence, whatever G1 recorded.
-        h.orphan_procs = Some(vec![ProcCpu {
-            pid: 51,
-            start: 9,
-            cpu_ns: 0,
-        }]);
-        assert!(!attributed(&h, &[id(51, 9)], false, no, no));
-        // A descendant of a live muzzle counts only while it lives.
-        h.orphan_procs = None;
-        h.pgid = Some(60);
-        assert!(attributed(&h, &[id(61, 9)], true, yes, no));
-        assert!(!attributed(&h, &[id(61, 9)], false, yes, no));
-        // The claim's own MUZZLE_HOLD needs no muzzle.
-        assert!(attributed(&h, &[id(61, 9)], false, no, yes));
+        let known = [id(50, 1), id(51, 9)];
+        assert!(attributed(50, &known, &[id(50, 1), id(60, 3)], no, yes));
+        assert!(attributed(50, &known, &[id(51, 9), id(60, 3)], no, yes));
+        // Gone after the listing: the rest may be another group's.
+        assert!(!attributed(50, &known, &[id(51, 9), id(60, 3)], no, no));
+        // A known pid with another start is another process, however old.
+        assert!(!attributed(50, &known, &[id(51, 8)], no, yes));
+        assert!(!attributed(50, &known, &[], no, yes));
+        assert!(!attributed(50, &[], &[id(60, 3)], no, yes));
+        // The claim's scope is as good.
+        let scoped = |m: ProcId| m.pid == 60;
+        assert!(attributed(50, &[], &[id(60, 3)], scoped, yes));
+        assert!(!attributed(50, &[], &[id(60, 3)], scoped, no));
+        // A leader that contradicts the record is a reuse, whatever else.
+        let now = [id(50, 2), id(51, 9), id(60, 3)];
+        assert!(!attributed(50, &known, &now, yes, yes));
     }
 
     #[test]
-    fn a_recorded_process_attributes_a_dead_muzzles_group() {
-        let no = |_: ProcId| false;
-        let yes = |_: ProcId| true;
-        let mut h = holder(50, "a", false, Some(60));
-        h.job_procs = vec![id(60, 5)];
-        assert!(attributed(&h, &[id(60, 5), id(61, 9)], false, no, no));
-        // The top command's pid, reused: not even a token helps.
-        assert!(!attributed(&h, &[id(60, 6), id(61, 9)], false, no, yes));
-        // A recorded pid that isn't the leader is just not evidence.
-        h.job_procs = vec![id(61, 5)];
-        assert!(!attributed(&h, &[id(61, 9)], false, no, no));
-    }
-
-    #[test]
-    fn a_live_keeper_attributes_only_members_older_than_itself() {
-        let no = |_: ProcId| false;
-        let mut h = holder(50, "a", true, Some(60));
-        h.start = 100;
-        // No `job_procs`: a holder an older muzzle wrote.
-        assert!(attributed(&h, &[id(61, 90), id(62, 120)], true, no, no));
-        assert!(!attributed(&h, &[id(62, 120)], true, no, no));
-        // A dead keeper's stamp may be from before a reboot.
-        assert!(!attributed(&h, &[id(61, 90)], false, no, no));
-        // A leader born after the handoff leads another group.
-        assert!(!attributed(&h, &[id(60, 110), id(61, 90)], true, no, no));
-        // The members recorded at the handoff outlive the keeper's say.
-        h.job_procs = vec![id(61, 90)];
-        assert!(attributed(&h, &[id(61, 90)], false, no, no));
+    fn a_scope_is_verified_by_boot_and_name() {
+        let mut h = holder(7, "a", false, Some(20));
+        h.unit = Some("muzzle-7-1-7.scope".into());
+        // No boot recorded, or not this one, or this one unknown.
+        assert_eq!(verified_unit(&h, Some("b")), None);
+        assert_eq!(verified_unit(&h, None), None);
+        h.boot = Some("a".into());
+        assert_eq!(verified_unit(&h, Some("b")), None);
+        assert_eq!(verified_unit(&h, None), None);
+        assert_eq!(verified_unit(&h, Some("a")), h.unit.as_deref());
+        // After a handoff the name is still the muzzle's, not the keeper's.
+        h.pid = 99;
+        assert_eq!(verified_unit(&h, Some("a")), None);
+        h.muzzle = Some(id(7, 1));
+        assert_eq!(verified_unit(&h, Some("a")), h.unit.as_deref());
+        // Another claim's, even one whose ticket ends the same.
+        h.unit = Some("muzzle-7-1-17.scope".into());
+        assert_eq!(verified_unit(&h, Some("a")), None);
+        // A container claim whose scope isn't verified is refused.
+        h.scope = h.unit.clone();
+        assert!(Plan::new(&h, Some("a")).unwrap_err().contains("scope"));
     }
 
     #[test]

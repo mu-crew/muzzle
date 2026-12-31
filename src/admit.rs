@@ -308,6 +308,8 @@ fn into_holder(w: Waiter, now_ms: u64, budget: u32) -> Holder {
         grace: false,
         job_procs: Vec::new(),
         muzzle: None,
+        boot: None,
+        unit: None,
         claim,
     }
 }

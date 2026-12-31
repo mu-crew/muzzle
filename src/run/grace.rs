@@ -152,8 +152,11 @@ impl Watch {
                 orphan_sample_ms: None,
                 orphan_procs: None,
                 grace: true,
+                // The top command is reaped only once the run is settled.
                 job_procs: self.target.identify(),
                 muzzle: None,
+                boot: proc::boot_id(),
+                unit: None,
                 claim,
             };
             s.holders.push(holder.clone());
@@ -216,7 +219,7 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
     };
     let mut beat = Heartbeat::watching(cx.store, watch);
     let mut deadline = Deadline::new(cx.run_timeout);
-    let (status, ru) = supervise(pid, target, &mut deadline, None, Some(&mut beat), None)?;
+    let status = supervise(pid, target, &mut deadline, None, Some(&mut beat), None)?;
     deadline.drain(target, None, Some(&mut beat), None);
     // Survivors of the top command still count: keep sampling until the
     // group empties or earns a claim. With a `--run-timeout` the watch
@@ -258,6 +261,7 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
     let watch = watch.expect("set above");
     let Some(promotion) = &watch.promoted else {
         // Fast or idle: nothing was claimed, nothing is logged.
+        let _ = proc::wait_child(pid);
         if let Some(path) = &args.report {
             let t = Times {
                 waited_s: 0.0,
@@ -287,7 +291,7 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::from(ending.code));
     };
 
-    let job = Job {
+    let mut job = Job {
         store: cx.store,
         ticket: promotion.holder.ticket,
         me: cx.me,
@@ -306,6 +310,8 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
     let mut released_ms = None;
     let total_cpu = watch.total_cpu_s();
     if kept {
+        // G4: before the reap below, as in `Job::run`.
+        job.holder.job_procs = target.identify();
         let r = job.hand_off(
             target,
             None,
@@ -317,10 +323,12 @@ pub(super) fn run(cx: &Ctx) -> anyhow::Result<ExitCode> {
         if let Err(e) = r {
             eprintln!("muzzle: {e:#}");
         }
+        let _ = proc::wait_child(pid);
     } else {
+        let ru = proc::wait_child(pid).map(|(_, ru)| ru).ok();
         let m = Measured {
-            cpu_s: Some(ru.cpu_s.max(total_cpu)),
-            mem_peak_mb: Some(super::scope::mb(ru.max_rss_bytes)),
+            cpu_s: Some(ru.map_or(total_cpu, |ru| ru.cpu_s.max(total_cpu))),
+            mem_peak_mb: ru.map(|ru| super::scope::mb(ru.max_rss_bytes)),
             procs: Some(watch.launches.count),
         };
         match job.release(ran_s, &ending, m, false) {

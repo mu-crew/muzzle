@@ -164,9 +164,10 @@ pub(super) fn group_members(pgid: Pid) -> io::Result<Vec<Pid>> {
     Ok(members)
 }
 
-/// The NUL-separated environment `pid` was exec'd with.
-pub(super) fn environ(pid: Pid) -> Option<Vec<u8>> {
-    fs::read(format!("/proc/{pid}/environ")).ok()
+pub(super) fn boot_id() -> Option<String> {
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 pub(super) fn logical_cores() -> io::Result<usize> {
